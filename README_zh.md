@@ -1,170 +1,90 @@
-# 飞歌网址导航（URL Navigator）
+# URLNav（URL Navigator 飞歌网址导航）
 
+[![Version](https://img.shields.io/badge/version-V0.7.0-blue.svg)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Custom-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.7+-blue.svg)](https://python.org)
-[![PyQt5](https://img.shields.io/badge/PyQt5-5.15+-green.svg)](https://pypi.org/project/PyQt5/)
+[![Python](https://img.shields.io/badge/python-3.8%2B-blue.svg)](https://python.org)
+[![PyQt5](https://img.shields.io/badge/PyQt5-5.15%2B-green.svg)](https://pypi.org/project/PyQt5/)
 
-一款现代化、功能丰富的桌面书签管理应用程序，具有直观的用户界面。
+URLNav 是一款以 Windows 为主要目标平台的桌面书签管理工具（PyQt5 构建）。项目重点是：组织效率、导入/导出兼容性，以及实用的安全检查与回归验证。
 
-[English Version](README.md) | [User Guide](docs/user_guide.md) | [用户指南](docs/用户指南.md)
+[English](README.md) | [User Guide](docs/user_guide.md) | [用户指南](docs/用户指南.md)
 
-## ✨ 主要特性
+当前版本：**V0.7.0**，更新内容见 [CHANGELOG.md](CHANGELOG.md)。仓库地址：<https://github.com/yihufree/URL-Navigator>。
 
-- 📁 **层次化组织**：使用文件夹和子文件夹组织书签
-- 🔍 **强大搜索**：快速搜索所有书签，支持过滤器
-- 🌐 **网站图标支持**：自动获取和缓存网站图标
-- 📥 **导入/导出**：支持 Chrome、Firefox、HTML 和 JSON 格式
-- 🎲 **盲盒功能**：随机书签发现功能
-- 📚 **历史记录**：跟踪访问过的书签
-- 🔒 **编辑锁定模式**：防止意外修改
-- 🌍 **多语言支持**：支持中文、英文、日文、德文、法文、韩文和西班牙文
-- 💾 **自动备份**：自动数据备份和恢复
+## 主要功能
 
-## 🖼️ 截图
+- 文件夹层级管理书签，文件夹树支持键盘上下键导航并联动右侧卡片
+- 全局搜索
+- 导入/导出：书签 HTML（Netscape 格式）与 JSON（兼容常见浏览器导出）
+- 网站图标获取与缓存（联网获取默认关闭，可在设置中开启；联网时仅访问公网地址，并限制重定向次数与响应大小）
+- “开魔盒”在选定目录范围内随机浏览书签
+- 历史记录
+- 编辑锁定模式（防误改）与可选密码保护（登录密码 + 密保问题）
+- 卡片多选、剪切/复制/粘贴、拖放、排序与撤销
+- 自动备份
+- 多语言界面（7 种语言：中文、English、日本語、한국어、Deutsch、Français、Español，见 `languages/`）
+
+## 截图
 
 ![Main Interface](docs/images/screenshot.png)
 
-## 🚀 快速开始
+## 安装与运行
 
-### 系统要求
+### 环境要求
 
-- Python 3.7 或更高版本
-- Windows（macOS 和 Linux无测试）
+- Python 3.8+
+- Windows（macOS/Linux 未做系统性测试）
 
-### 安装方法
+### 源码运行
 
-1. **克隆仓库**
-   
-   ```bash
-   git clone https://github.com/yourusername/url-navigator.git
-   cd url-navigator
-   ```
-
-2. 安装依赖
-   
-   ```
-   pip install -r requirements.txt
-   ```
-
-3. 运行应用程序
-   
-   ```
-   python main.py
-   ```
-   
-   ### 替代方案：下载预编译可执行文件
-   
-   从 Releases 页面下载最新版本。
-
-## 📖 使用方法
-
-### 基本操作
-
-1. 添加书签 ：点击"添加"按钮或从浏览器拖拽 URL
-2. 创建文件夹 ：在侧边栏右键点击创建新文件夹
-3. 搜索 ：使用 Ctrl+F 或点击搜索图标
-4. 导入/导出 ：通过文件菜单访问
-5. 开魔盒：也叫开盲盒，通过点击右上角的圆形魔盒按钮打开。可直接选择数字（1-5）或输入数字（>5）随机浏览。
-   详细说明请参阅 用户指南 。
-
-## 🛠️ 开发
-
-### 项目结构
-
-```
-url-navigator/
-├── main.py              # 应用程序入口
-├── app.py               # 主应用程序类
-├── config.py            # 配置管理
-├── requirements.txt     # Python 依赖
-├── ui/                  # 用户界面模块
-│   ├── main_window.py   # 主窗口
-│   ├── dialogs.py       # 对话框窗口
-│   └── ...
-├── models/              # 数据模型
-│   ├── data_manager.py  # 数据持久化
-│   └── ...
-├── services/            # 业务逻辑服务
-│   ├── favicon_service.py
-│   ├── import_export.py
-│   └── ...
-├── utils/               # 工具模块
-├── resources/           # 静态资源
-├── languages/           # 国际化文件
-└── docs/                # 文档
+```bash
+git clone https://github.com/yihufree/URL-Navigator.git
+cd URL-Navigator
+python -m venv .venv
+.\.venv\Scripts\activate
+pip install -r requirements.txt
+python main.py
 ```
 
-### 从源码构建
+### 可选依赖（增强能力）
 
-1. 安装开发依赖
-   
-   ```
-   pip install pyinstaller
-   ```
+以下依赖已经在 `requirements.txt` 中列出（可按需安装/启用）：
 
-2. 
+- `lxml` 与 `lxml_html_clean`：更安全/更稳的 HTML 解析与清理路径
 
-3.
+## 测试（回归脚本）
 
-### 下载体验版
+项目使用脚本形式的回归测试（不依赖 pytest），请在仓库根目录运行：
 
-[URL Navigator单EXE体验版](https://github.com/yihufree/URL-Navigator/releases/download/V0.60/URLNav_20250611.zip)
+```bash
+python tests/test_import_html_regression.py
+python tests/test_final_multilanguage.py
+python tests/fix_verification.py
+python tests/test_layout_optimization.py
+python tests/test_password_integration.py
+```
 
-## 🌐 国际化
+在无显示环境下可设置 `QT_QPA_PLATFORM=offscreen`。`tests/` 下另有部分手动/界面检查脚本，运行前请先查看内容。
 
-   应用程序支持多种语言。语言文件位于 languages/ 目录：
+## 打包（单 EXE）
 
-- zh.json - 中文（简体）
+先安装 PyInstaller，再使用同一个 Python 解释器运行打包脚本：
 
-- en.json - 英文
+```bash
+pip install pyinstaller
+python build.py
+```
 
-- ja.json - 日文
+输出位于 `dist/`（例如 `dist/URLNav_YYYYMMDD.exe`）。
 
-- de.json - 德文
+## 安全
 
-- fr.json - 法文
+请私下报告安全问题，见 [SECURITY.md](SECURITY.md)。
 
-- ko.json - 韩文
+## 参与贡献
 
-- es.json - 西班牙文
-  
-  ## 🤝 贡献
-  
-  我们欢迎贡献！请查看我们的 贡献指南 了解详情。
+见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-### 如何贡献
+## 许可证
 
-1. Fork 仓库
-
-2. 创建功能分支 ( git checkout -b feature/amazing-feature )
-
-3. 提交更改 ( git commit -m 'Add amazing feature' )
-
-4. 推送到分支 ( git push origin feature/amazing-feature )
-
-5. 打开 Pull Request
-   
-   ## 📝 许可证
-   
-   本项目采用自定义许可证 - 详情请参阅 LICENSE 文件。
-
-## 🐛 错误报告和功能请求
-
-请使用 GitHub Issues 页面报告错误或请求功能。
-
-## 📞 支持
-
-- 📖 用户指南
-
-- 🐛 问题跟踪器
-
-- 💬 讨论区
-  
-  ## 🙏 致谢
-
-- 使用 PyQt5 构建
-
-- 图标来自各种开源图标集
-
-- 感谢所有贡献者和用户
-  ⭐ 如果您觉得这个项目有用，请考虑给它一个星标！
+本项目为自定义、非商业许可，见 [LICENSE](LICENSE)。

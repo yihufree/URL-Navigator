@@ -1,170 +1,90 @@
-# URL Navigator
+# URLNav (URL Navigator)
 
+[![Version](https://img.shields.io/badge/version-V0.7.0-blue.svg)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Custom-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.7+-blue.svg)](https://python.org)
-[![PyQt5](https://img.shields.io/badge/PyQt5-5.15+-green.svg)](https://pypi.org/project/PyQt5/)
+[![Python](https://img.shields.io/badge/python-3.8%2B-blue.svg)](https://python.org)
+[![PyQt5](https://img.shields.io/badge/PyQt5-5.15%2B-green.svg)](https://pypi.org/project/PyQt5/)
 
-A modern, feature-rich desktop application for managing and organizing your bookmarks with an intuitive interface.
+URLNav is a Windows-first desktop bookmark manager built with PyQt5. It focuses on fast organization, import/export compatibility, and practical safety checks.
 
-[中文版本](README_zh.md) | [User Guide](docs/user_guide.md) | [用户指南](docs/用户指南.md)
+[中文说明](README_zh.md) | [User Guide](docs/user_guide.md) | [用户指南](docs/用户指南.md)
 
-## ✨ Features
+Current version: **V0.7.0** — see [CHANGELOG.md](CHANGELOG.md) for details. Repository: <https://github.com/yihufree/URL-Navigator>.
 
-- 📁 **Hierarchical Organization**: Organize bookmarks in folders and subfolders
-- 🔍 **Powerful Search**: Quick search across all bookmarks with filters
-- 🌐 **Favicon Support**: Automatic favicon fetching and caching
-- 📥 **Import/Export**: Support for Chrome, Firefox, HTML, and JSON formats
-- 🎲 **Blind Box**: Random bookmark discovery feature
-- 📚 **History Tracking**: Keep track of accessed bookmarks
-- 🔒 **Edit Lock Mode**: Prevent accidental modifications
-- 🌍 **Multi-language**: Support for Chinese, English, Japanese, German, French, Korean, and Spanish
-- 💾 **Auto-backup**: Automatic data backup and restore
+## Features
 
-## 🖼️ Screenshots
+- Folder hierarchy for bookmarks, with folder-tree keyboard navigation that keeps the card grid in sync
+- Full-text search
+- Import/Export: Netscape bookmarks HTML and JSON (compatible with common browsers)
+- Favicon fetching & caching (network fetch is disabled by default and can be enabled in Settings; when enabled it only accesses public hosts and limits redirects and response size)
+- "Blind box" random browsing within a selected folder
+- History tracking
+- Edit lock mode (prevent accidental changes) and optional password protection (password + security question)
+- Card multi-selection, cut/copy/paste, drag-and-drop, sorting and undo
+- Auto backup
+- Multi-language UI (7 languages: 中文, English, 日本語, 한국어, Deutsch, Français, Español; see `languages/`)
+
+## Screenshot
 
 ![Main Interface](docs/images/screenshot.png)
 
-## 🚀 Quick Start
+## Install & Run
 
-### Prerequisites
+### Requirements
 
-- Python 3.7 or higher
-- Windows（not test in macOS or Linux)
+- Python 3.8+
+- Windows (macOS/Linux are not actively tested)
 
-### Installation
+### From source
 
-1. **Clone the repository**
-   
-   ```bash
-   git clone https://github.com/yourusername/url-navigator.git
-   cd url-navigator
-   ```
-
-2. Install dependencies
-   
-   ```
-   pip install -r requirements.txt
-   ```
-
-3. Run the application
-   
-   ```
-   python main.py
-   ```
-   
-   ### Alternative: Download Pre-built Executable
-   
-   Download the latest release from the Releases page.
-   [URLNav_20260401](https://github.com/yihufree/URL-Navigator/releases/download/V0.60/URLNav_20260401.exe)
-
-## 📖 Usage
-
-### Basic Operations
-
-1. Adding Bookmarks : Click the "Add" button or drag URLs from your browser
-2. Creating Folders : Right-click in the sidebar to create new folders
-3. Searching : Use Ctrl+F or click the search icon
-4. Import/Export : Access through the File menu
-   For detailed instructions, see the User Guide .
-
-## 🛠️ Development
-
-### Project Structure
-
-```
-url-navigator/
-├── main.py              # Application entry point
-├── app.py               # Main application class
-├── config.py            # Configuration management
-├── requirements.txt     # Python dependencies
-├── ui/                  # User interface modules
-│   ├── main_window.py   # Main window
-│   ├── dialogs.py       # Dialog windows
-│   └── ...
-├── models/              # Data models
-│   ├── data_manager.py  # Data persistence
-│   └── ...
-├── services/            # Business logic services
-│   ├── favicon_service.py
-│   ├── import_export.py
-│   └── ...
-├── utils/               # Utility modules
-├── resources/           # Static resources
-├── languages/           # Internationalization files
-└── docs/                # Documentation
+```bash
+git clone https://github.com/yihufree/URL-Navigator.git
+cd URL-Navigator
+python -m venv .venv
+.\.venv\Scripts\activate
+pip install -r requirements.txt
+python main.py
 ```
 
-### Building from Source
+### Optional dependencies
 
-1. Install development dependencies
-   
-   ```
-   pip install pyinstaller
-   ```
+Optional packages are already listed in `requirements.txt`:
 
-2. 
+- `lxml` and `lxml_html_clean`: safer/faster HTML parsing and cleaning fallback
 
-3. 
+## Tests (Regression)
 
-### Downolad trial version 
+This repo uses lightweight regression scripts (no pytest required). Run them from the repository root:
 
-[URL Navigator单EXE体验版](https://github.com/yihufree/URL-Navigator/releases/download/V0.60/URLNav_20250611.zip)
+```bash
+python tests/test_import_html_regression.py
+python tests/test_final_multilanguage.py
+python tests/fix_verification.py
+python tests/test_layout_optimization.py
+python tests/test_password_integration.py
+```
 
-## 🌐 Internationalization
+On headless environments, set `QT_QPA_PLATFORM=offscreen`. Some other scripts under `tests/` are manual/UI checks; inspect them before running.
 
-   The application supports multiple languages. Language files are located in the languages/ directory:
+## Build (Single EXE)
 
-- zh.json - Chinese (Simplified)
+Install PyInstaller first, then run the build script with the same Python interpreter:
 
-- en.json - English
+```bash
+pip install pyinstaller
+python build.py
+```
 
-- ja.json - Japanese
+The output executable is generated under `dist/` (for example `dist/URLNav_YYYYMMDD.exe`).
 
-- de.json - German
+## Security
 
-- fr.json - French
+- Please report security issues privately. See [SECURITY.md](SECURITY.md).
 
-- ko.json - Korean
+## Contributing
 
-- es.json - Spanish
-  
-  ## 🤝 Contributing
-  
-  We welcome contributions! Please see our Contributing Guidelines for details.
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-### How to Contribute
+## License
 
-1. Fork the repository
-
-2. Create a feature branch ( git checkout -b feature/amazing-feature )
-
-3. Commit your changes ( git commit -m 'Add amazing feature' )
-
-4. Push to the branch ( git push origin feature/amazing-feature )
-
-5. Open a Pull Request
-   
-   ## 📝 License
-   
-   This project is licensed under a Custom License - see the LICENSE file for details.
-
-## 🐛 Bug Reports & Feature Requests
-
-Please use the GitHub Issues page to report bugs or request features.
-
-## 📞 Support
-
-- 📖 User Guide
-
-- 🐛 Issue Tracker
-
-- 💬 Discussions
-  
-  ## 🙏 Acknowledgments
-
-- Built with PyQt5
-
-- Icons from various open source icon sets
-
-- Thanks to all contributors and users
-  ⭐ If you find this project useful, please consider giving it a star!
+This project uses a custom, non-commercial license. See [LICENSE](LICENSE).

@@ -4,6 +4,7 @@
 import sys
 import os
 import functools
+import copy  # 2026-12-18 12:45 修改：粘贴使用深拷贝，避免共享子字典形成自引用/数据环
 
 # 将项目根目录添加到 sys.path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -17,7 +18,7 @@ from PyQt5.QtWidgets import (
 )
 
 from PyQt5.QtCore import Qt, pyqtSignal, QMimeData, QPoint, QByteArray, QTimer, QRect
-from PyQt5.QtGui import QIcon, QDrag, QPixmap, QPainter, QColor, QCursor, QPen, QMouseEvent, QImage
+from PyQt5.QtGui import QIcon, QDrag, QPixmap, QPainter, QColor, QCursor, QPen, QMouseEvent, QImage, QFontMetrics  # 2026-12-18 14:20 修改：卡片长文本省略显示需要QFontMetrics
 from PyQt5 import QtCore, QtGui
 
 from ui.dialogs import EditUrlDialog, EditFolderDialog
@@ -28,6 +29,42 @@ from utils.language_manager import language_manager
 # 设置日志级别为DEBUG
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
+
+# 2026-12-18 13:20 修改：新增拖放JSON载荷解析与目录包含判断辅助函数，统一校验结构防止畸形拖放数据导致崩溃或误移动
+def _parse_bookmark_items_payload(mime_data):
+    """解析 application/x-bookmark-items 的JSON数据，结构非法返回None"""
+    import json
+    try:
+        raw = bytes(mime_data.data("application/x-bookmark-items")).decode("utf-8")
+        data = json.loads(raw)
+    except Exception as e:
+        logger.warning(f"解析拖放项目JSON失败: {e}")
+        return None
+    if not isinstance(data, list) or not data:
+        return None
+    items = []
+    for item in data:
+        if not isinstance(item, dict):
+            return None
+        path = item.get("path")
+        name = item.get("name")
+        typ = item.get("type")
+        if not isinstance(path, list) or not all(isinstance(p, str) for p in path):
+            return None
+        if not isinstance(name, str) or not name:
+            return None
+        if typ not in ("url", "folder"):
+            return None
+        items.append({"path": list(path), "name": name, "type": typ})
+    return items
+
+
+def _is_target_in_folder(source_full_path, target_path):
+    """判断目标路径是否等于或位于源文件夹路径之内，用于阻止拖入自身/子孙目录"""
+    if len(target_path) < len(source_full_path):
+        return False
+    return all(source_full_path[i] == target_path[i] for i in range(len(source_full_path)))
+
 
 class BookmarkGridWidget(QScrollArea):
     """书签网格视图"""
@@ -191,6 +228,10 @@ class BookmarkGridWidget(QScrollArea):
     
     def set_current_path(self, path):
         """设置当前路径"""
+        # 2026-12-18 13:20 修改：切换路径时清空多选状态，防止跨目录残留selected_items被误删除/误拖拽
+        if path != self.current_path:
+            self.selected_items = []
+            self.last_selected_index = None
         self.current_path = path
         self.highlighted_item = None
         self.refresh()
@@ -213,6 +254,8 @@ class BookmarkGridWidget(QScrollArea):
     
     def refresh(self):
         """刷新显示"""
+        # 2026-12-18 13:20 修改：刷新前重置背景图标签引用，避免已销毁标签被继续引用
+        self.bg_label = None
         # 清除网格布局中的所有项目
         self._clear_layout(self.grid_layout)
         
@@ -226,6 +269,10 @@ class BookmarkGridWidget(QScrollArea):
         current_items = self.data_manager.get_item_at_path(self.current_path)
         
         if current_items is None:
+            # 2026-12-18 13:20 修改：路径无效时同步清空widget缓存与选中项，避免指向已删除卡片
+            self._item_widgets = []
+            self.selected_items = []
+            self.last_selected_index = None
             # 路径无效，显示错误信息
             label = QLabel("无效的路径")
             label.setAlignment(Qt.AlignCenter)
@@ -255,14 +302,29 @@ class BookmarkGridWidget(QScrollArea):
                 
                 # 设置背景图片在最上层显示
                 self.bg_label.raise_()
+                # 2026-12-18 13:20 修改：根目录背景图分支提前返回前清空卡片缓存/选中项，修复残留_item_widgets与选择状态（#23）
+                self._item_widgets = []
+                self.selected_items = []
+                self.last_selected_index = None
                 return
+        
+        # 2026-12-18 13:20 修改：过滤掉已被删除或类型变化的选中项，避免selected_items残留脏数据
+        if self.selected_items:
+            valid_keys = {(n, it.get("type")) for n, it in current_items.items() if isinstance(it, dict)}
+            self.selected_items = [(n, t) for (n, t) in self.selected_items if (n, t) in valid_keys]
         
         # 动态计算最大列数
         max_cols = self._calculate_max_columns()
+        # 2026-12-18 14:20 修改：统一卡片宽度，防止长标题/长URL撑大到480导致多列时右侧卡片溢出视口
+        viewport_width = self.viewport().width() if self.viewport() else self.item_width + 20
+        if max_cols <= 1:
+            self._card_width = max(200, min(self.item_width, viewport_width - 20))
+        else:
+            self._card_width = self.item_width
         logger.debug(f"刷新视图 - 使用列数: {max_cols}")
         
-        # 重置所有列的拉伸因子
-        for c in range(max_cols + 1):
+        # 2026-12-18 14:20 修改：重置布局中所有历史列的拉伸因子，避免列数变少后残留拉伸列造成右侧空白/溢出
+        for c in range(self.grid_layout.columnCount()):
             self.grid_layout.setColumnStretch(c, 0)
         
         # 添加项目到网格
@@ -349,8 +411,8 @@ class BookmarkGridWidget(QScrollArea):
     def _add_item_to_grid(self, name, item, row, col, max_cols):
         """添加项目到网格"""
         item_widget = BookmarkItemWidget(name, item, self.current_path, self.favicon_service)
-        item_widget.setMinimumWidth(360)
-        item_widget.setMaximumWidth(480)
+        # 2026-12-18 14:20 修改：卡片使用刷新时计算的统一宽度，避免右侧溢出
+        item_widget.setFixedWidth(getattr(self, '_card_width', self.item_width))
         item_widget.navigate_to.connect(self.navigate_to)
         item_widget.edit_item.connect(self._edit_item)
         item_widget.delete_item.connect(self._delete_item)
@@ -534,7 +596,7 @@ class BookmarkGridWidget(QScrollArea):
         
         # 获取当前路径下的项目
         current_items = self.data_manager.get_item_at_path(path)
-        if not current_items or name not in current_items:
+        if current_items is None or name not in current_items:  # 2026-12-18 12:45 修改：空文件夹{}为有效路径，仅None视为路径无效
             QMessageBox.warning(self, "删除失败", "项目不存在")
             return
             
@@ -601,47 +663,6 @@ class BookmarkGridWidget(QScrollArea):
                 else:
                     self._clear_layout(item.layout())
     
-    def _show_grid_context_menu(self, pos):
-        menu = QMenu(self)
-        
-        # 如果处于锁定状态，只显示有限的菜单项
-        if not self.is_locked:
-            add_url_action = QAction(icon_provider.get_icon("globe"), "添加网址", self)
-            add_url_action.triggered.connect(self._add_url)
-            menu.addAction(add_url_action)
-            
-            add_folder_action = QAction(icon_provider.get_icon("folder"), "添加文件夹", self)
-            add_folder_action.triggered.connect(self._add_folder)
-            menu.addAction(add_folder_action)
-            
-            # 如果剪贴板有数据，添加粘贴选项
-            if (self.clipboard_data and self._can_paste_to_current()) or self.cut_data:
-                menu.addSeparator()
-                paste_action = QAction(icon_provider.get_icon("paste"), "粘贴", self)
-                paste_action.triggered.connect(self._paste_item)
-                menu.addAction(paste_action)
-            
-            # 多选时批量操作
-            if len(self.selected_items) > 1:
-                menu.addSeparator()
-                batch_delete = QAction(icon_provider.get_icon("delete"), "批量删除", self)
-                batch_delete.triggered.connect(self._batch_delete)
-                menu.addAction(batch_delete)
-                
-                batch_copy = QAction(icon_provider.get_icon("copy"), "批量复制", self)
-                batch_copy.triggered.connect(self._batch_copy)
-                menu.addAction(batch_copy)
-                
-                batch_cut = QAction(QIcon(os.path.join(os.path.dirname(__file__), "../resources/icons/cut.ico")), "批量剪切", self)
-                batch_cut.triggered.connect(self._cut_selected)
-                menu.addAction(batch_cut)
-        
-        # 如果没有添加任何菜单项，则不显示菜单
-        if not menu.actions():
-            return
-            
-        menu.exec_(self.mapToGlobal(pos))
-
     def _can_paste_to_current(self):
         # 只允许粘贴到文件夹（当前目录）
         if not self.clipboard_data:
@@ -651,6 +672,8 @@ class BookmarkGridWidget(QScrollArea):
         if self.clipboard_data.get("type") == "url":
             return True
         if self.clipboard_data.get("type") == "folder":
+            return True
+        if self.clipboard_data.get("items"):  # 2026-12-18 12:45 修改：兼容统一items结构/批量复制，修复粘贴菜单不可用
             return True
         return False
 
@@ -812,7 +835,8 @@ class BookmarkGridWidget(QScrollArea):
             # 复制
             self.clipboard_data = {
                 "items": [],
-                "path": self.current_path,
+                "path": list(self.current_path),
+                "type": "batch"  # 2026-12-18 12:45 修改：批量复制补充type标识，与单项复制结构统一
             }
             
             # 收集所有选中项
@@ -881,7 +905,7 @@ class BookmarkGridWidget(QScrollArea):
         try:
             current_items = self.data_manager.get_item_at_path(self.current_path)
             
-            if not current_items:
+            if current_items is None:  # 2026-12-18 12:45 修改：空文件夹{}为有效路径，仅None视为路径无效（修复空目录无法粘贴）
                 QMessageBox.warning(self, "粘贴失败", "当前路径无效")
                 return
             
@@ -889,14 +913,32 @@ class BookmarkGridWidget(QScrollArea):
             if self.cut_data:
                 paste_data = self.cut_data
                 is_cut = True
-                item_count = len(paste_data["items"])
             elif self.clipboard_data:
                 paste_data = self.clipboard_data
                 is_cut = False
-                item_count = len(paste_data["items"])
             else:
                 QMessageBox.information(self, "粘贴", "剪贴板为空")
                 return
+            
+            # 2026-12-18 12:45 修改：校验剪贴板结构，避免单项复制缺items键时KeyError
+            if not paste_data.get("items"):
+                QMessageBox.information(self, "粘贴", "剪贴板为空")
+                return
+            item_count = len(paste_data["items"])
+            
+            # 2026-12-18 12:45 修改：拦截剪切到原目录（原会变成静默改名）及文件夹粘贴到自身/子文件夹（原会成环并删除源）
+            source_path = list(paste_data.get("path", []))
+            current_path = list(self.current_path)
+            if is_cut and source_path == current_path:
+                QMessageBox.warning(self, "粘贴失败", "剪切的项目已在当前目录，无需粘贴")
+                return
+            for item_data in paste_data["items"]:
+                item_type = item_data.get("type") or (item_data.get("data") or {}).get("type")
+                if item_type == "folder":
+                    source_full = source_path + [item_data["name"]]
+                    if len(current_path) >= len(source_full) and current_path[:len(source_full)] == source_full:
+                        QMessageBox.warning(self, "粘贴失败", "不能将文件夹粘贴到自己或其子文件夹中")
+                        return
             
             # 获取当前路径显示名称
             current_path_display = ""
@@ -958,8 +1000,8 @@ class BookmarkGridWidget(QScrollArea):
                     name = f"{base_name} ({counter})"
                     counter += 1
                 
-                # 复制项目数据
-                item = item_data["data"].copy()
+                # 2026-12-18 12:45 修改：由浅拷贝copy()改为深拷贝deepcopy()，避免与原数据共享子字典导致自引用/数据环
+                item = copy.deepcopy(item_data["data"])
                 
                 # 添加项目
                 current_items[name] = item
@@ -1011,6 +1053,7 @@ class BookmarkGridWidget(QScrollArea):
         self.selected_items = []
         self.last_selected_index = None
         self.refresh()
+        self.selection_changed.emit()  # 2026-12-18 13:20 修改：清空选择后通知主窗口刷新按钮/状态栏启用状态
 
     def _batch_delete(self, confirm_from_main=False):
         """批量删除所选项目"""
@@ -1070,7 +1113,7 @@ class BookmarkGridWidget(QScrollArea):
             # 获取当前路径的项目
             current_items = self.data_manager.get_item_at_path(self.current_path)
             
-            if not current_items:
+            if current_items is None:  # 2026-12-18 12:45 修改：空文件夹{}为有效路径，仅None视为路径无效
                 QMessageBox.warning(self, "删除失败", "当前路径无效")
                 return
             
@@ -1148,23 +1191,38 @@ class BookmarkGridWidget(QScrollArea):
     
     def dropEvent(self, event):
         """处理拖拽放置事件"""
+        if self.is_locked:  # 2026-12-18 13:05 修改：锁定状态下拒绝拖放写入，修复拖放绕过锁定
+            event.ignore()
+            return
         logger.debug(f"接收到dropEvent: {event.mimeData().formats()}")
         drop_success = False
         if event.mimeData().hasFormat("application/x-bookmark-items"):
-            import json
-            items = json.loads(bytes(event.mimeData().data("application/x-bookmark-items")).decode("utf-8"))
+            # 2026-12-18 13:20 修改：解析批量拖放JSON前做结构与字段白名单校验，并对文件夹拖入自身/子孙目录做防护
+            items = _parse_bookmark_items_payload(event.mimeData())
+            if items is None:
+                logger.warning("批量拖放数据格式无效，已忽略")
+                event.ignore()
+                return
             all_success = True
+            moved_count = 0
             for item in items:
                 source_path = item["path"]
                 source_name = item["name"]
                 # 跳过同目录
                 if source_path == self.current_path:
                     continue
+                if item["type"] == "folder" and _is_target_in_folder(source_path + [source_name], self.current_path):
+                    QMessageBox.warning(self, "移动失败", "不能将文件夹移动到其子文件夹中")
+                    all_success = False
+                    continue
                 success = self.data_manager.move_item(source_path, source_name, self.current_path)
-                if not success:
+                if success:
+                    moved_count += 1
+                else:
                     logger.error(f"移动失败: {source_name} 从 {source_path} 到 {self.current_path}")
                     all_success = False
-            self.data_manager.save()
+            if moved_count > 0:
+                self.data_manager.save()
             if all_success:
                 event.accept()
                 drop_success = True
@@ -1175,11 +1233,17 @@ class BookmarkGridWidget(QScrollArea):
             # 拖拽后清除选中
             self.clear_selection()
             return
-        elif event.mimeData().hasFormat("application/x-bookmark-item") or event.mimeData().hasFormat("application/x-qabstractitemmodeldatalist"):
-            data = event.mimeData().data("application/x-bookmark-item").data().decode()
-            parts = data.split("|")
+        elif event.mimeData().hasFormat("application/x-bookmark-item"):  # 2026-12-18 12:57 修改：移除x-qabstractitemmodeldatalist分支条件，使下方树→网格拖放分支可达（原被本分支截获恒失败）
+            # 2026-12-18 13:20 修改：旧pipe格式解析增加异常处理与字段类型校验，避免畸形数据崩溃
+            try:
+                data = event.mimeData().data("application/x-bookmark-item").data().decode()
+                parts = data.split("|")
+            except Exception as e:
+                logger.warning(f"解析旧格式拖放数据失败: {e}")
+                event.ignore()
+                return
             logger.debug(f"接收到拖放数据: {data}")
-            if len(parts) >= 3:
+            if len(parts) >= 3 and parts[1] and parts[2] in ("url", "folder"):
                 source_path_str = parts[0]
                 source_name = parts[1]
                 source_type = parts[2]
@@ -1386,6 +1450,8 @@ class BookmarkGridWidget(QScrollArea):
             self.refresh()
 
     def _start_drag(self):
+        if self.is_locked:  # 2026-12-18 13:05 修改：锁定状态下禁止发起拖拽，修复拖放绕过锁定
+            return
         if not self.selected_items:
             return
         from PyQt5.QtCore import QMimeData, QByteArray
@@ -1402,14 +1468,10 @@ class BookmarkGridWidget(QScrollArea):
                         'type': w.item['type']
                     })
                     break
-        if len(items_to_drag) > 1:
-            mime_data.setData('application/x-bookmark-items', QByteArray(json.dumps(items_to_drag).encode('utf-8')))
-        else:
-            # 单项拖拽
-            item = items_to_drag[0]
-            path_str = ",".join(item['path']) if item['path'] else ""
-            data = f"{path_str}|{item['name']}|{item['type']}"
-            mime_data.setData("application/x-bookmark-item", QByteArray(data.encode()))
+        if not items_to_drag:  # 2026-12-18 13:05 修改：防止拖拽项已失效时items_to_drag为空导致IndexError
+            return
+        # 2026-12-18 13:20 修改：单项与多项拖拽统一使用 application/x-bookmark-items JSON MIME，避免pipe格式路径含|或逗号时解析错位
+        mime_data.setData('application/x-bookmark-items', QByteArray(json.dumps(items_to_drag).encode('utf-8')))
         drag.setMimeData(mime_data)
         drag.exec_(Qt.MoveAction)
 
@@ -1585,8 +1647,12 @@ class BookmarkItemWidget(QWidget):
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(1)  # 缩小名称与网址之间的间距
 
+        # 2026-12-18 14:20 修改：记录完整文本用于省略显示与悬浮提示，避免长文本撑破卡片
+        self._full_name = str(self.name)
+        self._full_url = str(self.item.get("url", ""))
+
         # 名称标签
-        self.name_label = QLabel(self.name)
+        self.name_label = QLabel(self._full_name)
         name_font = self.name_label.font()
         name_font.setPointSizeF(13.0)
         name_font.setBold(True)
@@ -1594,15 +1660,19 @@ class BookmarkItemWidget(QWidget):
         self.name_label.setStyleSheet("color: #222;")
         self.name_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.name_label.setWordWrap(False)
+        self.name_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.name_label.setToolTip(self._full_name)
 
         # 网址标签
-        self.url_label = QLabel(self.item.get("url", ""))
+        self.url_label = QLabel(self._full_url)
         url_font = self.url_label.font()
         url_font.setPointSizeF(10.0)
         self.url_label.setFont(url_font)
         self.url_label.setStyleSheet("color: #888;")
         self.url_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.url_label.setWordWrap(False)
+        self.url_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.url_label.setToolTip(self._full_url)
         self.url_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.url_label.setContextMenuPolicy(Qt.CustomContextMenu)
         self.url_label.customContextMenuRequested.connect(self._url_context_menu)
@@ -1623,11 +1693,25 @@ class BookmarkItemWidget(QWidget):
         self.setMaximumWidth(480)
         self.setMinimumHeight(68)
         self.setMaximumHeight(90)
+        self._update_elided_texts()  # 2026-12-18 14:20 修改：初始化文本省略显示
+
+    # 2026-12-18 14:20 修改：按当前卡片宽度对名称/网址做省略显示，完整文本保留在tooltip
+    def _update_elided_texts(self):
+        available_width = max(40, self.width() - 78)
+        name_metrics = QFontMetrics(self.name_label.font())
+        self.name_label.setText(name_metrics.elidedText(self._full_name, Qt.ElideRight, available_width))
+        url_metrics = QFontMetrics(self.url_label.font())
+        self.url_label.setText(url_metrics.elidedText(self._full_url, Qt.ElideMiddle, available_width))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_elided_texts()
 
         # 保持原有上下文菜单、拖拽等逻辑
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_context_menu)
         self.setAcceptDrops(True)
+        self.setMouseTracking(True)  # 2026-04-01 00:00 外观：卡片启用悬停态（不影响功能，仅提升交互反馈）
     
     def _on_icon_clicked(self):
         # 模拟卡片单击（用于选中/多选，不直接打开网址）
@@ -1663,6 +1747,18 @@ class BookmarkItemWidget(QWidget):
             # 更新为清理后的URL
             if sanitized_url != self.item["url"]:
                 self.item["url"] = sanitized_url
+                # 2026-12-18 15:00 修改：规范化URL写回后同步卡片显示并落盘保存，修复重启后规范化结果丢失
+                self._full_url = sanitized_url
+                self.url_label.setToolTip(sanitized_url)
+                self._update_elided_texts()
+                grid = self.parent()
+                while grid and not isinstance(grid, BookmarkGridWidget):
+                    grid = grid.parent()
+                if grid is not None and getattr(grid, "data_manager", None) is not None:
+                    try:
+                        grid.data_manager.save()
+                    except Exception as e:
+                        logger.error(f"保存规范化URL失败: {e}")
 
             import webbrowser
             webbrowser.open(self.item["url"])
@@ -1772,9 +1868,16 @@ class BookmarkItemWidget(QWidget):
             if reply != QMessageBox.Yes:
                 return
                 
+            # 2026-12-18 12:45 修改：单项复制统一为items列表结构（原缺items键导致粘贴恒KeyError），并深拷贝、补充type兼容_can_paste_to_current
             parent.clipboard_data = {
-                "path": self.path,
-                "name": self.name,
+                "items": [
+                    {
+                        "name": self.name,
+                        "type": self.item["type"],
+                        "data": copy.deepcopy(self.item)
+                    }
+                ],
+                "path": list(self.path),
                 "type": self.item["type"]
             }
             
@@ -1801,12 +1904,12 @@ class BookmarkItemWidget(QWidget):
     def highlight(self):
         """高亮显示"""
         self.highlighted = True
-        self.setStyleSheet("background-color: #e0f0ff; border: 2px solid #0078d7; border-radius: 5px;")
+        self.setStyleSheet("background-color: #e7f3ff; border: 2px solid #0078d4; border-radius: 10px;")
     
     def set_selected(self, selected):
         self.selected = selected
         if selected:
-            self.setStyleSheet("background-color: #cce5ff; border: 2px solid #0078d7; border-radius: 5px;")
+            self.setStyleSheet("background-color: #dbeafe; border: 2px solid #0078d4; border-radius: 10px;")
         else:
             self.setStyleSheet("")
     

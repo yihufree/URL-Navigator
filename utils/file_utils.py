@@ -279,8 +279,11 @@ def is_safe_path(base_dir, path):
     abs_base_dir = os.path.abspath(base_dir)
     abs_path = os.path.abspath(path)
     
-    # 验证路径是否在基础目录内
-    is_safe = abs_path.startswith(abs_base_dir)
+    # 使用 commonpath 判断真实目录归属，避免前缀误判
+    try:
+        is_safe = os.path.commonpath([abs_base_dir, abs_path]) == abs_base_dir  # 2026-03-31 00:00 P0整改：修复前缀匹配误判，按真实目录层级校验路径安全
+    except ValueError:
+        is_safe = False  # 2026-03-31 00:00 P0整改：跨盘符等非法场景直接判定为不安全路径
     
     if not is_safe:
         logger.warning(f"检测到不安全的路径访问尝试: {path} 不在 {base_dir} 内")
@@ -362,5 +365,42 @@ def safe_write_file(base_dir, file_path, content, encoding='utf-8'):
         with open(path, 'w', encoding=enc) as f:
             f.write(cont)
         return ""
+            
+    return safe_file_operation(base_dir, file_path, write_func, content, encoding)
+
+def safe_write_file_atomic(base_dir, file_path, content, encoding='utf-8'):
+    """
+    安全地原子写入文件内容（写临时文件后替换）
+    
+    Args:
+        base_dir: 基础目录
+        file_path: 文件路径
+        content: 要写入的内容
+        encoding: 文件编码
+        
+    Returns:
+        (success, message) 元组
+    """
+    def write_func(path, cont, enc):
+        target_dir = os.path.dirname(path)
+        prefix = os.path.basename(path) + "."  # 2026-04-01 00:00 性能P1：原子写入，避免大文件写入中断导致损坏
+        tmp_fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=prefix, suffix=".tmp")  # 2026-04-01 00:00 性能P1：临时文件放在同目录以便原子替换
+        try:
+            os.close(tmp_fd)
+            with open(tmp_path, 'w', encoding=enc) as f:
+                f.write(cont)
+                try:
+                    f.flush()
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
+            os.replace(tmp_path, path)
+            return ""
+        finally:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
             
     return safe_file_operation(base_dir, file_path, write_func, content, encoding)

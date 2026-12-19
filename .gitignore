@@ -1,0 +1,38 @@
+# 2026-12-18 修改：仓库卫生，忽略Python缓存/构建产物/本地备份与IDE临时文件
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# 打包与构建产物
+build/
+dist/
+*.spec
+
+# 本地备份与临时目录
+work_file_old/
+.screenshots/
+*.tmp
+*.bak
+
+# 测试与工具缓存
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDE / 编辑器本地配置
+.idea/
+.vscode/
+.trae/
+*.code-workspace
+
+# 2026-12-18 15:00 修改：忽略本地虚拟环境目录，避免误提交虚拟环境文件
+.venv*/
+venv/
+env/
+
+# 日志与系统文件
+logs/
+*.log
+.DS_Store
+Thumbs.db

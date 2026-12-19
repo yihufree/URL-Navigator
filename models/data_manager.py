@@ -6,7 +6,7 @@ import json
 import logging
 from PyQt5.QtCore import QObject, pyqtSignal
 from PyQt5.QtWidgets import QMessageBox
-from utils.file_utils import safe_read_file, safe_write_file
+from utils.file_utils import safe_read_file, safe_write_file_atomic  # 2026-04-01 00:00 性能P1：保存采用原子写入，减少大数据保存风险
 from utils.json_utils import safe_json_load, safe_json_dump, validate_json_schema
 from ui.icons import resource_path
 
@@ -85,10 +85,9 @@ class DataManager(QObject):
                 "保存失败", 
                 f"书签数据结构无效，无法保存。\n错误: {validation_error}"
             )
-            return
+            return False  # 2026-12-18 13:15 修改：保存失败返回False，供调用方判断保存结果
         
-        # 使用安全 JSON 序列化
-        json_success, json_data, json_error = safe_json_dump(self.data)
+        json_success, json_data, json_error = safe_json_dump(self.data, compact=True)  # 2026-04-01 00:00 性能P1：内部保存使用紧凑JSON，加快保存与读取
         
         if not json_success:
             logger.error(f"序列化数据失败: {json_error}")
@@ -97,13 +96,13 @@ class DataManager(QObject):
                 "保存失败", 
                 f"无法序列化书签数据。\n错误: {json_error}"
             )
-            return
+            return False  # 2026-12-18 13:15 修改：保存失败返回False，供调用方判断保存结果
             
-        # 使用安全文件写入
-        success, message = safe_write_file(base_dir, self.data_file, json_data, encoding='utf-8')
+        success, message = safe_write_file_atomic(base_dir, self.data_file, json_data, encoding='utf-8')  # 2026-04-01 00:00 性能P1：原子写入（写临时文件后替换）
         
         if success:
             logger.info(f"数据已保存到 {self.data_file}")
+            return True  # 2026-12-18 13:15 修改：保存成功返回True，供调用方判断保存结果
         else:
             logger.error(f"保存数据失败: {message}")
             QMessageBox.warning(
@@ -111,6 +110,7 @@ class DataManager(QObject):
                 "保存失败", 
                 f"无法保存书签数据。\n错误: {message}"
             )
+            return False  # 2026-12-18 13:15 修改：保存失败返回False，供调用方判断保存结果
     
     def load_default_data(self):
         """加载默认数据"""

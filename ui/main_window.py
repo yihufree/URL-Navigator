@@ -9,7 +9,8 @@ import shutil
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QSplitter, 
     QToolBar, QAction, QFileDialog, QInputDialog, 
-    QMessageBox, QProgressDialog, QLineEdit, QToolButton, QMenu, QStatusBar, QPushButton, QDialog, QRadioButton, QDialogButtonBox, QLabel, QScrollArea
+    QMessageBox, QProgressDialog, QLineEdit, QToolButton, QMenu, QStatusBar, QPushButton, QDialog, QRadioButton, QDialogButtonBox, QLabel, QScrollArea, QSizePolicy,
+    QWidgetAction, QComboBox
 )
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QIcon
@@ -26,6 +27,30 @@ from utils.language_manager import language_manager
 from utils.blind_box_manager import BlindBoxManager
 
 logger = logging.getLogger(__name__)
+
+class _OverflowToolbarContainer(QWidget):
+    """2026-12-18 14:22 新增：工具栏单行容器，宽度变化时回调主窗口重新计算溢出按钮"""
+    def __init__(self, on_resize, parent=None):
+        super().__init__(parent)
+        self._on_resize = on_resize
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._on_resize:
+            self._on_resize()
+
+    def minimumSizeHint(self):
+        # 2026-12-18 14:22 新增：允许工具栏容器收缩，溢出由主窗口手动管理
+        hint = super().minimumSizeHint()
+        return QtCore.QSize(0, hint.height())
+
+class _ToolbarToolButton(QToolButton):
+    """2026-12-18 15:20 新增：两字符标签的工具栏按钮在自然宽度基础上增加5px（随文本/语言动态生效）"""
+    def sizeHint(self):
+        size = super().sizeHint()
+        if len(self.text().strip()) == 2:
+            size.setWidth(size.width() + 5)
+        return size
 
 class MainWindow(QWidget):
     """主窗口"""
@@ -56,7 +81,6 @@ class MainWindow(QWidget):
         # 创建工具栏
         toolbar = QToolBar()
         toolbar.setIconSize(QtCore.QSize(32, 32))
-        toolbar.setStyleSheet("QToolBar { spacing: 1px; }")  # 进一步减小工具栏按钮间距
         
         # 先创建所有QAction
         self.add_url_action = QAction(icon_provider.get_icon("globe"), language_manager.tr("main_window.add_url"), self)
@@ -118,31 +142,42 @@ class MainWindow(QWidget):
             (self.lock_action, language_manager.tr("main_window.lock"), self._toggle_lock),
             (self.about_action, language_manager.tr("main_window.about"), self._show_about_dialog),
         ]
-        # 清空toolbar原有action
+        # 2026-12-18 14:22 修改：工具栏改用自定义单行容器，避免QToolBar原生溢出禁用扩展按钮，并自行管理>>扩展菜单
+        self.toolbar = toolbar
         toolbar.clear()
+        self._toolbar_action_buttons = []
+        self._toolbar_overflow_actions = []
+        self._toolbar_container = _OverflowToolbarContainer(self._update_toolbar_overflow, toolbar)
+        self._toolbar_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        toolbar_layout = QHBoxLayout(self._toolbar_container)
+        toolbar_layout.setContentsMargins(0, 0, 0, 0)
+        toolbar_layout.setSpacing(2)
+
         # 依次添加自定义按钮
         for action, text, slot in button_configs:
-            btn = QToolButton()
+            # 2026-12-18 15:20 修改：工具栏按钮改用_ToolbarToolButton，两字符标签自动增宽5px
+            btn = _ToolbarToolButton(self._toolbar_container)
             btn.setDefaultAction(action)
+            # 2026-12-18 16:05 修改：自定义容器中的按钮不再自动继承QToolBar图标尺寸，显式恢复32px大图标
+            btn.setIconSize(toolbar.iconSize())
             if action == self.paste_action: # 新增判断
                 btn.setObjectName("pasteButton") # 为粘贴按钮设置 objectName
                 btn.setAutoRaise(False)  # <--- 新增这一行
             btn.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
             btn.setText(text)
-            btn.setMinimumWidth(50)  # 减小按钮最小宽度
-            if text in ["添加网址", "添加目录"]:
-                btn.setMinimumWidth(60)  # 减小特定按钮宽度
-            elif text == "打开网站":
-                btn.setMinimumWidth(70)  # 减小打开网站按钮宽度
+            btn.setMinimumWidth(0)
+            btn.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
             btn.setSizePolicy(btn.sizePolicy().horizontalPolicy(), btn.sizePolicy().verticalPolicy())
-            toolbar.addWidget(btn)
+            toolbar_layout.addWidget(btn)
+            self._toolbar_action_buttons.append(btn)
         
         # 添加垂直分隔线
-        separator = QWidget()
+        separator = QWidget(self._toolbar_container)
         separator.setFixedWidth(1)
         separator.setStyleSheet("background-color: #CCCCCC;")  # 设置分隔线颜色
         separator.setFixedHeight(40)  # 设置分隔线高度
-        toolbar.addWidget(separator)
+        toolbar_layout.addWidget(separator)
+        self._toolbar_separator = separator
         
         # 创建搜索框和搜索按钮
         search_layout = QHBoxLayout()
@@ -150,27 +185,31 @@ class MainWindow(QWidget):
         search_layout.setSpacing(2)  # 紧凑布局
         
         # 添加搜索输入框
+        # 2026-12-18 16:05 修改：恢复为普通QLineEdit，由Toolbar布局按可用空间自适应分配宽度
         self.search_edit = QLineEdit()
+        self.search_edit.setObjectName("searchEdit")
         self.search_edit.setPlaceholderText(language_manager.tr("main_window.search_placeholder"))
         self.search_edit.returnPressed.connect(self._search)
         self.search_edit.setMinimumWidth(50)  # 设置搜索框宽度在100-200之间
-        self.search_edit.setMaximumWidth(750)  # 最大宽度限制
+        self.search_edit.setMaximumWidth(2000)
+        self.search_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         search_layout.addWidget(self.search_edit)
         
         # 创建搜索按钮
-        search_btn = QToolButton()
+        # 2026-12-18 15:20 修改：搜索按钮同样使用_ToolbarToolButton，两字符“搜索”自动增宽5px
+        search_btn = _ToolbarToolButton()
         search_btn.setDefaultAction(self.search_action)
         search_btn.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-        search_btn.setText("搜索")
-        search_btn.setMinimumWidth(50)
+        # 2026-12-18 14:15 修改：删除硬编码“搜索”覆盖，按钮文本完全由 search_action 与当前语言决定
+        search_btn.setMinimumWidth(0)
+        search_btn.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
         search_btn.setIconSize(QtCore.QSize(32, 32))  # 设置搜索按钮图标大小与工具栏其他按钮一致
         search_layout.addWidget(search_btn)
 
         # === 添加语言选择下拉框 ===
-        from PyQt5.QtWidgets import QComboBox
         self.language_combo = QComboBox()
-        self.language_combo.setMinimumWidth(90)
-        self.language_combo.setMaximumWidth(150)
+        # 2026-12-18 15:31 修改：语言下拉框固定宽度76px（Windows实际样式下自然宽度83px、原受最小宽90px限制实际为90px，固定76px才能保证净减14px；原仅改范围会回落到83px只减7px）
+        self.language_combo.setFixedWidth(76)
         available_languages = language_manager.get_available_languages()
         current_language = language_manager.get_current_language()
         for code, name in available_languages.items():
@@ -185,7 +224,10 @@ class MainWindow(QWidget):
                     code = self.language_combo.itemData(i)
                     if code != language_manager.get_current_language():
                         language_manager.set_language(code)
-                        # 保存到设置（与设置界面一致）
+                        # 2026-12-18 14:15 修改：统一语言持久化，config与QSettings同步写入
+                        if hasattr(self.app, 'config'):
+                            self.app.config.set("language", "current", code)
+                            self.app.config.save()
                         if hasattr(self.app, 'settings'):
                             self.app.settings.setValue("language", code)
                     break
@@ -195,14 +237,48 @@ class MainWindow(QWidget):
         search_layout.setSpacing(5)
         search_layout.setContentsMargins(0, 0, 5, 0)  # 仅右侧外边距为5
         # === 语言选择下拉框结束 ===
+        try:
+            h = self.language_combo.sizeHint().height()
+            self.search_edit.setFixedHeight(h * 2)
+        except Exception:
+            pass
 
         # 创建一个容器小部件以保存搜索布局
         search_widget = QWidget()
+        search_widget.setObjectName("toolbarSearchWidget")
         search_widget.setLayout(search_layout)
+        search_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._toolbar_search_widget = search_widget
         
-        # 添加自动伸展来推动搜索框到右侧
-        toolbar.addWidget(QWidget())
-        toolbar.addWidget(search_widget)
+        # 2026-12-18 16:05 修改：用可隐藏的伸展间隔代替固定addStretch；搜索区显示时由搜索区自适应占满剩余宽度
+        self._toolbar_flex_spacer = QWidget(self._toolbar_container)
+        self._toolbar_flex_spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._toolbar_flex_spacer.hide()
+        toolbar_layout.addWidget(self._toolbar_flex_spacer, 1)
+        overflow_btn = QToolButton(self._toolbar_container)
+        overflow_btn.setObjectName("toolbarOverflowButton")
+        overflow_btn.setText(">>")
+        overflow_btn.setToolTip("更多")
+        overflow_btn.setPopupMode(QToolButton.InstantPopup)
+        overflow_btn.setAutoRaise(True)
+        overflow_btn.setMinimumWidth(32)
+        self._toolbar_overflow_menu = QMenu(self)
+        self._toolbar_overflow_menu.aboutToShow.connect(self._populate_toolbar_overflow_menu)
+        overflow_btn.setMenu(self._toolbar_overflow_menu)
+        overflow_btn.hide()
+        self._toolbar_overflow_btn = overflow_btn
+        toolbar_layout.addWidget(overflow_btn)
+        # 2026-12-18 16:05 修改：搜索区设置伸缩因子1，随窗口宽度自适应
+        toolbar_layout.addWidget(search_widget, 1)
+        right_spacer = QWidget(self._toolbar_container)
+        right_spacer.setFixedWidth(6)
+        self._toolbar_right_spacer = right_spacer
+        toolbar_layout.addWidget(right_spacer)
+        # 2026-12-18 14:22 新增：固定容器最小高度，搜索区收入>>菜单时工具栏高度保持不变
+        toolbar_heights = [search_widget.sizeHint().height(), overflow_btn.sizeHint().height(), separator.height()]
+        toolbar_heights.extend(btn.sizeHint().height() for btn in self._toolbar_action_buttons)
+        self._toolbar_container.setMinimumHeight(max(toolbar_heights))
+        toolbar.addWidget(self._toolbar_container)
         
         # 添加工具栏到布局
         layout.addWidget(toolbar)
@@ -364,16 +440,203 @@ class MainWindow(QWidget):
         
         # 设置布局
         self.setLayout(layout)
-        # 美化主窗口边框
+        self.setObjectName("MainWindow")
         self.setStyleSheet("""
             QWidget#MainWindow {
-                border: 10px solid #7a8ba7;
+                background: #f6f7f9;
+                border: 1px solid #d6dbe5;
                 border-radius: 12px;
-                background: #f8f9fa;
-                box-shadow: 0 0 0 4px #c7d0e0 inset;
+            }
+
+            QToolBar {
+                background: #ffffff;
+                border: 1px solid #e5e7eb;
+                border-radius: 10px;
+                padding: 4px;
+                spacing: 4px;
+            }
+            QToolBar QToolButton {
+                padding: 3px 0px;
+            }
+            QLineEdit#searchEdit {
+                padding: 0px 2px;
+            }
+
+            QToolButton, QPushButton {
+                background-color: #ffffff;
+                border: 1px solid #d6dbe5;
+                border-radius: 8px;
+                padding: 6px 10px;
+                color: #111827;
+            }
+            QToolButton:hover, QPushButton:hover {
+                background-color: #f3f6fb;
+                border-color: #c5ccd8;
+            }
+            QToolButton:pressed, QPushButton:pressed {
+                background-color: #e7eefb;
+                border-color: #aab4c4;
+            }
+            QPushButton:disabled, QToolButton:disabled {
+                color: #9ca3af;
+                background-color: #f3f4f6;
+                border-color: #e5e7eb;
+            }
+
+            QLineEdit, QComboBox {
+                background-color: #ffffff;
+                border: 1px solid #d6dbe5;
+                border-radius: 8px;
+                padding: 6px 8px;
+                selection-background-color: #dbeafe;
+                selection-color: #111827;
+            }
+            QLineEdit:focus, QComboBox:focus {
+                border-color: #0078d4;
+            }
+
+            QTreeWidget, QListWidget, QScrollArea {
+                background: #ffffff;
+                border: 1px solid #e5e7eb;
+                border-radius: 10px;
+            }
+
+            QTreeWidget {
+                outline: 0;
+            }
+            QTreeWidget::item {
+                padding: 6px 6px;
+                margin: 2px 4px;
+                border-radius: 6px;
+            }
+            QTreeWidget::item:hover {
+                background: #f3f6fb;
+            }
+            QTreeWidget::item:selected, QListWidget::item:selected {
+                background: #e7f3ff;
+                color: #111827;
+            }
+
+            QStatusBar {
+                background: #ffffff;
+                border-top: 1px solid #e5e7eb;
+                color: #374151;
+            }
+
+            QMenu {
+                background: #ffffff;
+                border: 1px solid #d6dbe5;
+                border-radius: 10px;
+                padding: 4px;
+            }
+            QMenu::item {
+                padding: 6px 10px;
+                border-radius: 6px;
+            }
+            QMenu::item:selected {
+                background: #e7f3ff;
+            }
+
+            QTabWidget::pane {
+                border: 1px solid #e5e7eb;
+                border-radius: 10px;
+                background: #ffffff;
+                top: -1px;
+            }
+            QTabBar::tab {
+                background: #f3f4f6;
+                border: 1px solid #e5e7eb;
+                border-bottom: none;
+                border-top-left-radius: 10px;
+                border-top-right-radius: 10px;
+                padding: 8px 12px;
+                margin-right: 6px;
+                color: #374151;
+            }
+            QTabBar::tab:selected {
+                background: #ffffff;
+                color: #111827;
+                border-color: #d6dbe5;
+            }
+            QTabBar::tab:hover {
+                background: #eef2f7;
+            }
+
+            QHeaderView::section {
+                background: #ffffff;
+                color: #374151;
+                padding: 6px 8px;
+                border: none;
+                border-bottom: 1px solid #e5e7eb;
+            }
+
+            QCheckBox, QRadioButton {
+                color: #111827;
+                spacing: 8px;
+            }
+            QCheckBox::indicator, QRadioButton::indicator {
+                width: 16px;
+                height: 16px;
+            }
+
+            QDialogButtonBox QPushButton {
+                min-width: 88px;
+            }
+
+            QMessageBox, QProgressDialog {
+                background: #ffffff;
+                border: 1px solid #e5e7eb;
+                border-radius: 12px;
+            }
+            QMessageBox QLabel, QProgressDialog QLabel {
+                color: #111827;
+            }
+            QProgressBar {
+                background: #f3f4f6;
+                border: 1px solid #e5e7eb;
+                border-radius: 6px;
+                height: 12px;
+                text-align: center;
+                color: #374151;
+            }
+            QProgressBar::chunk {
+                background-color: #0078d4;
+                border-radius: 6px;
+            }
+
+            QScrollBar:vertical {
+                background: transparent;
+                width: 12px;
+                margin: 2px;
+            }
+            QScrollBar::handle:vertical {
+                background: #cfd6e3;
+                border-radius: 6px;
+                min-height: 24px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: #b9c2d3;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0px;
+            }
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+                background: transparent;
+            }
+
+            QWidget#BookmarkItemWidget {
+                background: #ffffff;
+                border: 1px solid #e5e7eb;
+                border-radius: 10px;
+            }
+            QWidget#BookmarkItemWidget:hover {
+                border-color: #c5ccd8;
+                background: #fbfcff;
+            }
+            QWidget#BookmarkItemWidget:focus {
+                border-color: #0078d4;
             }
         """)
-        self.setObjectName("MainWindow")
         
         # 连接信号
         self.folder_tree.path_changed.connect(self.bookmark_grid.set_current_path)
@@ -429,7 +692,6 @@ class MainWindow(QWidget):
             self._show_locked_message()
             return
             
-        self._save_undo_snapshot()
         # 获取当前选中的路径
         selected_path = self.folder_tree.get_selected_path()
         if not selected_path:
@@ -449,6 +711,8 @@ class MainWindow(QWidget):
         )
         
         if ok and new_name and new_name != folder_name:
+            # 2026-12-18 13:20 修改：撤销快照移到对话框确认后保存，取消/无变化不再污染撤销栈
+            self._save_undo_snapshot()
             # 重命名文件夹
             success = self.app.data_manager.update_item(
                 parent_path,
@@ -476,7 +740,6 @@ class MainWindow(QWidget):
             self._show_locked_message()
             return
             
-        self._save_undo_snapshot()
         # 优先删除右侧卡片区选中项
         if hasattr(self, 'bookmark_grid') and self.bookmark_grid.selected_items:
             items = self.bookmark_grid.selected_items
@@ -497,6 +760,7 @@ class MainWindow(QWidget):
                 msg = "你确定要删除" + "、".join(msg_parts) + "吗？"
             reply = QMessageBox.question(self, "确认删除", msg, QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if reply == QMessageBox.Yes:
+                # 2026-12-18 13:20 修改：确认后由_batch_delete内部统一保存快照，避免此处重复压栈
                 self.bookmark_grid._batch_delete(confirm_from_main=True)
             return
         # 否则删除左侧文件夹树选中的文件夹
@@ -508,6 +772,8 @@ class MainWindow(QWidget):
         msg = f'你确定要删除"{folder_name}"文件夹吗？'
         reply = QMessageBox.question(self, "确认删除", msg, QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.Yes:
+            # 2026-12-18 13:20 修改：撤销快照移到用户确认删除后保存，取消删除不再污染撤销栈
+            self._save_undo_snapshot()
             # 删除文件夹
             success = self.app.data_manager.delete_item(selected_path[:-1], folder_name)
             
@@ -529,7 +795,6 @@ class MainWindow(QWidget):
             self._show_locked_message()
             return
             
-        self._save_undo_snapshot()
         # 获取当前路径，优先使用树形视图的选择
         selected_path = self.folder_tree.get_selected_path()
         if selected_path:
@@ -541,6 +806,8 @@ class MainWindow(QWidget):
         dialog = AddUrlDialog(self.app.favicon_service, current_path, self)
         
         if dialog.exec_():
+            # 2026-12-18 13:20 修改：撤销快照移到添加对话框确认后保存，取消对话框不再污染撤销栈
+            self._save_undo_snapshot()
             url_data = dialog.get_data()
             
             # 添加URL
@@ -564,7 +831,6 @@ class MainWindow(QWidget):
             self._show_locked_message()
             return
             
-        self._save_undo_snapshot()
         # 获取当前路径，优先使用树形视图的选择
         selected_path = self.folder_tree.get_selected_path()
         if selected_path:
@@ -576,6 +842,8 @@ class MainWindow(QWidget):
         dialog = AddFolderDialog(current_path, self)
         
         if dialog.exec_():
+            # 2026-12-18 13:20 修改：撤销快照移到添加对话框确认后保存，取消对话框不再污染撤销栈
+            self._save_undo_snapshot()
             folder_name = dialog.get_folder_name()
             
             # 添加文件夹
@@ -620,7 +888,7 @@ class MainWindow(QWidget):
                 
             # 验证文件大小
             file_size_mb = os.path.getsize(file_path) / (1024*1024)
-            MAX_SIZE_MB = 3
+            MAX_SIZE_MB = 5
             if file_size_mb > MAX_SIZE_MB:
                 QMessageBox.warning(
                     self, 
@@ -653,25 +921,32 @@ class MainWindow(QWidget):
         progress.show()
         
         # 连接信号
-        self.app.import_export_service.import_progress.connect(
-            lambda value, text: progress.setValue(value) or progress.setLabelText(text)
-        )
+        # 2026-12-18 15:00 修改：改用具名槽函数，便于finally中精确断开进度信号
+        def _on_import_progress(value, text):
+            progress.setValue(value)
+            progress.setLabelText(text)
+
+        self.app.import_export_service.import_progress.connect(_on_import_progress)
         
-        # 根据文件类型选择导入方法
-        file_ext = os.path.splitext(file_path)[1].lower()
-        if file_ext in ['.json']:
-            # JSON导入
-            count = self.app.import_export_service.import_json(file_path)
-            import_type = "JSON"
-        else:
-            # HTML导入（默认）
-            count = self.app.import_export_service.import_html(file_path)
-            import_type = "HTML"
-        
-        # 断开信号
-        self.app.import_export_service.import_progress.disconnect()
+        # 2026-12-18 15:00 修改：导入过程放入try/finally，异常时也能断开进度信号并关闭进度框，避免信号残留
+        try:
+            # 根据文件类型选择导入方法
+            file_ext = os.path.splitext(file_path)[1].lower()
+            if file_ext in ['.json']:
+                # JSON导入
+                count = self.app.import_export_service.import_json(file_path)
+                import_type = "JSON"
+            else:
+                # HTML导入（默认）
+                count = self.app.import_export_service.import_html(file_path)
+                import_type = "HTML"
+        finally:
+            # 断开信号
+            self.app.import_export_service.import_progress.disconnect(_on_import_progress)
+            progress.close()
         
         if count > 0:
+            self.app.data_manager.save()  # 2026-12-18 13:15 修改：导入成功后落盘保存，修复重启后丢失导入数据
             QMessageBox.information(self, "导入成功", f"已成功从{import_type}文件导入 {count} 个书签")
         else:
             QMessageBox.warning(self, "导入失败", f"导入书签失败，请检查{import_type}文件格式")
@@ -811,7 +1086,8 @@ class MainWindow(QWidget):
                 update_progress(100, "导出完成")
                 
                 # 显示结果
-                success_count = sum([html_success, json_success, log_success])
+                # 2026-12-18 13:40 修改：html/json返回条目数、log为布尔，统一转bool后再计数，修复成功计数语义混用导致误报
+                success_count = sum([bool(html_success), bool(json_success), bool(log_success)])
                 if success_count == 3:
                     QMessageBox.information(self, "导出成功", f"已成功导出所有3个文件到:\n{os.path.dirname(html_path)}")
                     success = True
@@ -924,11 +1200,13 @@ class MainWindow(QWidget):
                         self.status_bar.showMessage(message, 3000)
                     
                     # 查找并选中该项目
-                    for w, name, typ in getattr(self.bookmark_grid, '_item_widgets', []):
+                    for w, name, typ in list(getattr(self.bookmark_grid, '_item_widgets', [])):
                         if name == item_name:
                             # 设置选中状态
                             self.bookmark_grid.selected_items = [(name, typ)]
-                            self.bookmark_grid.refresh()
+                            # 2026-12-18 13:25 修改：先同步视觉选中，待打开网址后再refresh，避免先销毁控件w再调用w._open_url()触发RuntimeError并误报搜索失败
+                            if hasattr(w, 'set_selected'):
+                                w.set_selected(True)
                             
                             # 如果是URL类型，可以选择自动打开
                             if typ == "url":
@@ -944,6 +1222,7 @@ class MainWindow(QWidget):
                                 if reply == QMessageBox.Yes:
                                     # 调用打开URL方法
                                     w._open_url()
+                            self.bookmark_grid.refresh()  # 2026-12-18 13:25 修改：打开动作完成后再刷新，保留选中状态
                             break
             
             # 如果进行了删除操作，刷新UI
@@ -1201,13 +1480,14 @@ class MainWindow(QWidget):
     def _show_about_dialog(self):
         """显示关于对话框"""
         # message = """<div style="font-size: 10pt;"><b>URL Navigator</b><br>作者：Yifree(开发者昵称)<br>版本：V0.5<br>时间：20250603<br><br>
-        message = """<div style="font-size: 10pt;"><b>名称：URL Navigator（中文名称：飞歌网址导航）</b><h3><pre>作者：Yifree(开发者昵称)               版本：V0.60             时间：20250611</pre></h3>
-    （一）URL Navigator（飞歌网址导航） 是一款功能丰富的网址导航与书签管理工具，支持书签的添加、编辑、剪切、复制、粘贴、删除、回退、移动、导入、导出、排序、锁定、图标更新、分组管理、智能搜索、语种切换、开魔盒、历史查询、自动备份等功能，帮助用户高效管理和访问保存的网址。<br>
+        # 2026-12-18 15:20 修改：版本 V0.7.0，时间更新为今天，并按软件最新情况更新关于内容（新增功能、图标联网安全说明、7 种语言说明）
+        message = """<div style="font-size: 10pt;"><b>名称：URL Navigator（中文名称：飞歌网址导航）</b><h3><pre>作者：Yifree(开发者昵称)               版本：V0.7.0             时间：20261218</pre></h3>
+    （一）URL Navigator（飞歌网址导航） 是一款功能丰富的网址导航与书签管理工具，支持书签的添加、编辑、剪切、复制、粘贴、删除、回退、移动、导入、导出、排序、锁定、密码保护、图标更新、分组管理、智能搜索、语种切换、开魔盒、历史查询、自动备份、文件夹树键盘导航联动等功能，帮助用户高效管理和访问保存的网址。<br>
     （二）💖特色功能："开魔盒"功能可随机浏览收藏的书签中的网站。用户先选择目录范围（不选择时为全部），再输入想打开的网址数量，软件会在选定的范围内随机打开指定数量的网址供浏览，每次浏览的网址图标会显示在“开魔盒”按钮下方，再次开魔盒时刷新。此功能方便保存大量书签的朋友查看自己保存的网站历史。<br>    
     （三）用户可自行设置网址的书签数据、图标文件、历史记录数据、日志文件的文件夹或名称，也可以设置数据自动备份文件夹（书签数据一般在C:\\Users\\用户名\\.url_navigator\\目录下，名称为bookmarks.json，用户可使用设置功能进行更改）。系统有每日自动备份功能，位置可在设置中更改。<br>
     （四）可导入chrome等浏览器导出的规范HTML格式书签文件（尽量只有一个层级，在一个目录下，否则速度慢且容易出错），也可以使用本软件导出或备份的json格式书签文件（将书签备份文件名称改为bookmarks.json）直接覆盖掉原来的json文件，速度更快）；用户的书签数据可全部或部分导出为json格式和HTML格式。可搜索网址和查看历史记录，在结果中再打开或定位网址位置。<br>
-    （五）可批量全部或部分更新图标（速度较慢），可将网址卡片按照名称和添加时间排序。为防止误操作，可使用'锁定'功能暂时禁用部分功能，再次点击时解锁。<br>
-    （六）软件有语种选择功能，提供部分语言主要操作界面翻译，满足不同语种使用人员的基本使用。<br>
+    （五）可批量全部或部分更新图标（速度较慢）；网站图标联网获取默认关闭，可在设置中开启，联网获取时仅访问公网地址并限制重定向次数与文件大小，降低安全风险。可将网址卡片按照名称和添加时间排序；文件夹树支持键盘上下键导航并联动右侧卡片。为防止误操作，可使用'锁定'功能暂时禁用部分功能，再次点击时解锁；也可设置登录密码与密保问题保护软件。<br>
+    （六）软件支持中文、English、日本語、한국어、Deutsch、Français、Español 共 7 种界面语言，主要操作界面及密码保护、历史记录等核心对话框均提供对应翻译，满足不同语种使用人员的基本使用。<br>
     （七）本软件为个人开发，产权属于开发者本人（本页所示作者名称为昵称，权利人为昵称对应的实际开发者）。作者许可您一项个人的、可撤销的、不可转让的、非独占地和非商业的合法使用本产品的权利，您不享有本产品的所有权。作者基于本协议对您的授权仅为授权您个人以非商业的目的对于本产品进行使用，任何超出个人使用目的的使用行为都必须另行获得作者本人具体的、单独的、书面的授权，协议未明示授权的其他一切权利仍由我方保留，您在行使该等权利前须另行获得我方的书面许可，同时我方如未行使前述任何权利，并不构成对该权利的放弃。严禁任何单位和个人未经授权将软件（或将项目改头换面）用于营利或非法用途，否则将追究法律责任。<br>
     （八）本软件为个人开发，开发者不承担任何责任，请用户自行承担使用风险。<br>
       💖🌹感谢您的使用！欢迎提出宝贵意见！😊 <br>
@@ -1269,7 +1549,7 @@ class MainWindow(QWidget):
             return
             
         if hasattr(self, 'bookmark_grid'):
-            self._save_undo_snapshot()  # 先保存快照
+            # 2026-12-18 13:20 修改：移除此处提前快照，粘贴确认后由_paste_item内部统一保存，避免重复压栈
             self.bookmark_grid._paste_item()
     
     def _show_settings_dialog(self):
@@ -1291,8 +1571,12 @@ class MainWindow(QWidget):
         self.bookmark_grid._cut_selected()
     
     def _save_undo_snapshot(self):
+        # 2026-12-18 13:20 修改：与栈顶快照相同则跳过，避免重复操作产生连续重复快照占用撤销栈
+        snapshot = copy.deepcopy(self.app.data_manager.data)
+        if self.undo_stack and self.undo_stack[-1] == snapshot:
+            return
         # 保存当前数据快照到撤销栈
-        self.undo_stack.append(copy.deepcopy(self.app.data_manager.data))
+        self.undo_stack.append(snapshot)
         # 限制撤销栈长度，防止内存溢出
         if len(self.undo_stack) > 20:
             self.undo_stack.pop(0)
@@ -1312,6 +1596,7 @@ class MainWindow(QWidget):
             last_data = self.undo_stack.pop()
             self.app.data_manager.data = copy.deepcopy(last_data)
             self.app.data_manager.data_changed.emit()
+            self.app.data_manager.save()  # 2026-12-18 13:15 修改：撤销后落盘保存，修复撤销结果重启后丢失
             QMessageBox.information(self, "回退", "已撤销上一步操作。")
     
     def _toggle_sort_mode(self):
@@ -1400,57 +1685,87 @@ class MainWindow(QWidget):
         """显示锁定状态提示消息"""
         QMessageBox.warning(self, "锁定状态", "目前处于编辑锁定状态，如需使用相关功能，请点击锁定按钮进行解锁。")
     
-    def closeEvent(self, event):
-        """处理窗口关闭事件"""
-        self.closing.emit()
-        event.accept()
-
     def update_status_bar(self):
         """更新状态栏信息"""
-        # 统计各级目录数量
+        if not hasattr(self, '_status_update_timer'):
+            self._status_update_timer = QtCore.QTimer(self)  # 2026-04-01 00:00 性能P0：状态栏统计去抖，避免频繁递归导致卡顿
+            self._status_update_timer.setSingleShot(True)  # 2026-04-01 00:00 性能P0：状态栏统计去抖
+            self._status_update_timer.timeout.connect(self._update_status_bar_now)  # 2026-04-01 00:00 性能P0：状态栏统计去抖
+            self._status_data_version = 0  # 2026-04-01 00:00 性能P0：状态栏统计缓存版本号（data_changed时递增）
+            self._status_cache_global = None  # 2026-04-01 00:00 性能P0：缓存全局统计（按版本）
+            self._status_cache_current = None  # 2026-04-01 00:00 性能P0：缓存当前目录统计（按版本+路径）
+            try:
+                self.app.data_manager.data_changed.connect(self._on_status_data_changed)  # 2026-04-01 00:00 性能P0：数据变化时刷新缓存并去抖更新
+            except Exception:
+                pass
+        self._status_update_timer.start(150)  # 2026-04-01 00:00 性能P0：去抖延迟，合并短时间多次更新
+
+    def _on_status_data_changed(self):
+        self._status_data_version += 1  # 2026-04-01 00:00 性能P0：数据变化时递增版本，驱动缓存失效
+        self._status_cache_global = None  # 2026-04-01 00:00 性能P0：数据变化时清空全局统计缓存
+        self._status_cache_current = None  # 2026-04-01 00:00 性能P0：数据变化时清空目录统计缓存
+        self.update_status_bar()  # 2026-04-01 00:00 性能P0：数据变化后去抖刷新状态栏
+
+    def _update_status_bar_now(self):
+        if not hasattr(self, 'status_bar') or not self.status_bar:  # 2026-04-01 00:00 性能P0：防御性检查，避免初始化阶段异常
+            return
+
         data = self.app.data_manager.data
-        level_counts = []
-        def count_levels(d, level=1):
-            if len(level_counts) < level:
-                level_counts.append(0)
-            for v in d.values():
-                if v["type"] == "folder":
-                    level_counts[level-1] += 1
-                    count_levels(v["children"], level+1)
-        count_levels(data)
-        level_info = '，'.join([f'{i+1}级目录{n}个' for i, n in enumerate(level_counts)])
-        # 统计全部网址卡片总数
-        def count_urls(d):
-            cnt = 0
-            for v in d.values():
-                if v["type"] == "url":
-                    cnt += 1
-                elif v["type"] == "folder":
-                    cnt += count_urls(v["children"])
-            return cnt
-        total_urls = count_urls(data)
-        # 当前文件夹下一级目录和网址卡片数量
+        data_version = getattr(self, '_status_data_version', 0)
+
+        cached_global = self._status_cache_global
+        if cached_global and cached_global[0] == data_version:
+            level_info, total_urls = cached_global[1], cached_global[2]
+        else:
+            level_counts = []
+            def count_levels(d, level=1):
+                if len(level_counts) < level:
+                    level_counts.append(0)
+                for v in d.values():
+                    if v["type"] == "folder":
+                        level_counts[level-1] += 1
+                        count_levels(v["children"], level+1)
+            count_levels(data)
+            level_info = '，'.join([f'{i+1}级目录{n}个' for i, n in enumerate(level_counts)])
+
+            def count_urls(d):
+                cnt = 0
+                for v in d.values():
+                    if v["type"] == "url":
+                        cnt += 1
+                    elif v["type"] == "folder":
+                        cnt += count_urls(v["children"])
+                return cnt
+            total_urls = count_urls(data)
+            self._status_cache_global = (data_version, level_info, total_urls)  # 2026-04-01 00:00 性能P0：缓存全局统计结果
+
         current_path = self.bookmark_grid.current_path if hasattr(self, 'bookmark_grid') else []
-        current_items = self.app.data_manager.get_item_at_path(current_path)
-        subdir_count = 0
-        url_count = 0
-        if current_items:
-            for v in current_items.values():
-                if v["type"] == "folder":
-                    subdir_count += 1
-                elif v["type"] == "url":
-                    url_count += 1
-        # 当前文件夹下所有网址卡片数量（递归）
-        def count_urls_in_folder(d):
-            cnt = 0
-            for v in d.values():
-                if v["type"] == "url":
-                    cnt += 1
-                elif v["type"] == "folder":
-                    cnt += count_urls_in_folder(v["children"])
-            return cnt
-        total_urls_in_current = count_urls_in_folder(current_items) if current_items else 0
-        # 状态栏文本
+        current_path_key = (data_version, tuple(current_path))
+        cached_current = self._status_cache_current
+        if cached_current and cached_current[0] == current_path_key:
+            subdir_count, url_count, total_urls_in_current = cached_current[1], cached_current[2], cached_current[3]
+        else:
+            current_items = self.app.data_manager.get_item_at_path(current_path)
+            subdir_count = 0
+            url_count = 0
+            if current_items:
+                for v in current_items.values():
+                    if v["type"] == "folder":
+                        subdir_count += 1
+                    elif v["type"] == "url":
+                        url_count += 1
+
+            def count_urls_in_folder(d):
+                cnt = 0
+                for v in d.values():
+                    if v["type"] == "url":
+                        cnt += 1
+                    elif v["type"] == "folder":
+                        cnt += count_urls_in_folder(v["children"])
+                return cnt
+            total_urls_in_current = count_urls_in_folder(current_items) if current_items else 0
+            self._status_cache_current = (current_path_key, subdir_count, url_count, total_urls_in_current)  # 2026-04-01 00:00 性能P0：缓存目录统计结果
+
         current_path_str = '/'.join(current_path) if current_path else '根目录'
         text = f'    【 统计信息： 1. {level_info}，全部网址{total_urls}个。    ||  2.当前目录：{current_path_str}，下一级目录{subdir_count}个，网址{url_count}个，包含所有子目录网址{total_urls_in_current}个。】'
         self.status_bar.showMessage(text)
@@ -1584,6 +1899,9 @@ class MainWindow(QWidget):
                     if code == current_language:
                         self.language_combo.setCurrentIndex(i)
                         break
+            # 2026-12-18 14:22 新增：语言切换后按钮宽度变化，重新计算工具栏溢出状态
+            if hasattr(self, '_update_toolbar_overflow'):
+                self._update_toolbar_overflow()
             logger.info(f"主窗口界面文本已更新为: {language_manager.get_current_language()}")
         except Exception as e:
             logger.error(f"更新主窗口界面文本时发生错误: {e}")
@@ -1629,7 +1947,168 @@ class MainWindow(QWidget):
                         child.setText(language_manager.tr("main_window.about"))
         except Exception as e:
             logger.error(f"更新工具栏文本时发生错误: {e}")
-    
+
+    def _update_toolbar_overflow(self):
+        """2026-12-18 14:33 修改：空间充足显示全部动作按钮与搜索区；不足时隐藏搜索区并从右收起溢出动作，显示>>按钮"""
+        if not hasattr(self, '_toolbar_container'):
+            return
+        if getattr(self, '_updating_toolbar_overflow', False):
+            return
+        container = self._toolbar_container
+        width = container.width()
+        if width <= 0:
+            return
+        self._updating_toolbar_overflow = True
+        try:
+            # 2026-12-18 14:22 新增：按当前样式实时校准容器最小高度，避免搜索区隐藏时工具栏变矮
+            toolbar_heights = [
+                self._toolbar_search_widget.sizeHint().height(),
+                self._toolbar_overflow_btn.sizeHint().height(),
+                self._toolbar_separator.height()
+            ]
+            toolbar_heights.extend(btn.sizeHint().height() for btn in self._toolbar_action_buttons)
+            preferred_height = max(toolbar_heights)
+            if container.minimumHeight() != preferred_height:
+                container.setMinimumHeight(preferred_height)
+            layout = container.layout()
+            spacing = layout.spacing() if layout is not None else 2
+            margins = 0
+            if layout is not None:
+                contents_margins = layout.contentsMargins()
+                margins = contents_margins.left() + contents_margins.right()
+            buttons = self._toolbar_action_buttons
+            max_count = len(buttons)
+            # 2026-12-18 15:20 修改：按钮sizeHint已包含两字符按钮+5px增宽，溢出宽度计算直接使用sizeHint
+            button_widths = [max(btn.sizeHint().width(), 1) for btn in buttons]
+            sep_width = 1
+            overflow_width = max(
+                self._toolbar_overflow_btn.sizeHint().width(),
+                self._toolbar_overflow_btn.minimumWidth(),
+                32
+            )
+            right_spacer_width = self._toolbar_right_spacer.width()
+            search = self._toolbar_search_widget
+            # 2026-12-18 16:05 修改：搜索区按最小宽度判断可见性，可见时再伸缩占满剩余空间，实现宽度自适应
+            search_min = search.minimumSizeHint().width()
+
+            def required_width(visible_count, show_search, search_width, show_overflow):
+                item_count = visible_count
+                used_width = sum(button_widths[:visible_count])
+                if visible_count > 0:
+                    item_count += 1
+                    used_width += sep_width
+                if show_search:
+                    item_count += 1
+                    used_width += search_width
+                else:
+                    item_count += 1  # 搜索区隐藏时显示可伸缩间隔占位
+                if show_overflow:
+                    item_count += 1
+                    used_width += overflow_width
+                item_count += 1  # 右侧6px间隔块
+                used_width += right_spacer_width
+                return margins + used_width + spacing * max(item_count - 1, 0)
+
+            # 2026-12-18 16:05 修改：全部按钮与搜索区最小宽度可容纳时即显示并以伸缩填满剩余空间，不足时才收入>>菜单
+            if required_width(max_count, True, search_min, False) <= width:
+                visible_count = max_count
+                show_search = True
+                show_overflow = False
+            else:
+                # 2026-12-18 14:33 修改：空间不足时隐藏右侧搜索区与语言下拉框，按自然宽度显示动作按钮，其余收进>>菜单
+                show_search = False
+                show_overflow = True
+                visible_count = 0
+                for count in range(max_count - 1, -1, -1):
+                    if required_width(count, False, 0, True) <= width:
+                        visible_count = count
+                        break
+
+            for index, btn in enumerate(buttons):
+                btn.setVisible(index < visible_count)
+            self._toolbar_separator.setVisible(visible_count > 0)
+            search.setVisible(show_search)
+            # 2026-12-18 16:05 修改：搜索区显示时隐藏占位间隔（让搜索区占满剩余宽度），隐藏时显示占位间隔将>>推到右侧
+            self._toolbar_flex_spacer.setVisible(not show_search)
+            self._toolbar_overflow_btn.setVisible(show_overflow)
+            self._toolbar_overflow_actions = [btn.defaultAction() for btn in buttons[visible_count:]]
+            self._toolbar_search_visible = show_search
+            self._toolbar_overflow_active = show_overflow
+        finally:
+            self._updating_toolbar_overflow = False
+
+    def _populate_toolbar_overflow_menu(self):
+        """2026-12-18 14:22 新增：重建自定义>>菜单，内嵌搜索区与语言下拉框并列出溢出动作"""
+        menu = self._toolbar_overflow_menu
+        menu.clear()
+        panel = QWidget(menu)
+        panel.setObjectName("toolbarOverflowPanel")
+        panel_layout = QHBoxLayout(panel)
+        panel_layout.setContentsMargins(6, 4, 6, 4)
+        panel_layout.setSpacing(4)
+
+        overflow_edit = QLineEdit(panel)
+        overflow_edit.setObjectName("toolbarOverflowSearchEdit")
+        overflow_edit.setText(self.search_edit.text())
+        overflow_edit.setPlaceholderText(self.search_edit.placeholderText())
+        overflow_edit.setMinimumWidth(160)
+        panel_layout.addWidget(overflow_edit, 1)
+
+        overflow_search_btn = QToolButton(panel)
+        overflow_search_btn.setObjectName("toolbarOverflowSearchButton")
+        overflow_search_btn.setIcon(self.search_action.icon())
+        overflow_search_btn.setText(self.search_action.text())
+        overflow_search_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        overflow_search_btn.setIconSize(QtCore.QSize(16, 16))
+        overflow_search_btn.setAutoRaise(True)
+        panel_layout.addWidget(overflow_search_btn)
+
+        overflow_lang_combo = QComboBox(panel)
+        overflow_lang_combo.setObjectName("toolbarOverflowLanguageCombo")
+        overflow_lang_combo.setMinimumWidth(90)
+        for code, name in language_manager.get_available_languages().items():
+            overflow_lang_combo.addItem(name, code)
+        current_language = language_manager.get_current_language()
+        for i in range(overflow_lang_combo.count()):
+            if overflow_lang_combo.itemData(i) == current_language:
+                overflow_lang_combo.setCurrentIndex(i)
+                break
+        panel_layout.addWidget(overflow_lang_combo)
+
+        widget_action = QWidgetAction(menu)
+        widget_action.setDefaultWidget(panel)
+        menu.addAction(widget_action)
+
+        def run_search():
+            self.search_edit.setText(overflow_edit.text())
+            menu.close()
+            # 菜单关闭后再执行搜索，避免QMessageBox/SearchDialog与菜单事件循环冲突
+            QtCore.QTimer.singleShot(0, self._search)
+
+        overflow_edit.returnPressed.connect(run_search)
+        overflow_search_btn.clicked.connect(run_search)
+        overflow_edit.textChanged.connect(self.search_edit.setText)
+
+        def on_overflow_language_changed(index):
+            code = overflow_lang_combo.itemData(index)
+            if not code or code == language_manager.get_current_language():
+                return
+            menu.close()
+            # 通过主语言下拉框切换，复用原有持久化与界面刷新逻辑
+            for i in range(self.language_combo.count()):
+                if self.language_combo.itemData(i) == code:
+                    self.language_combo.setCurrentIndex(i)
+                    break
+
+        overflow_lang_combo.currentIndexChanged.connect(on_overflow_language_changed)
+
+        overflow_actions = getattr(self, '_toolbar_overflow_actions', [])
+        if overflow_actions:
+            menu.addSeparator()
+            for action in overflow_actions:
+                if action is not None:
+                    menu.addAction(action)
+
     def _show_blind_box_dialog(self):
         """显示网站盲盒对话框"""
         # 盲盒功能在锁定状态下仍可使用，因为它是只读操作
@@ -1798,7 +2277,7 @@ class MainWindow(QWidget):
         
         # 定位到网址标签
         locate_action = QAction(QIcon(resource_path("resources/icons/search.png")), 
-                               "定位到网址标签", self)
+                               language_manager.tr("context_menu.locate_in_grid", "定位到网址标签"), self)  # 2026-12-18 14:15 修改：改为多语言key
         locate_action.triggered.connect(lambda: self._locate_url_in_grid(url, name))
         menu.addAction(locate_action)
         
@@ -1813,6 +2292,22 @@ class MainWindow(QWidget):
             url: 要打开的URL
         """
         try:
+            # 2026-12-18 13:32 修改：打开前统一调用validate_url校验，阻断危险协议（保持黑名单+警告确认既定策略）
+            from utils.url_utils import validate_url
+            is_valid, sanitized_url, message = validate_url(url)
+            if not is_valid:
+                QMessageBox.warning(self, "无效的URL", message)
+                return
+            if message:
+                reply = QMessageBox.question(
+                    self, "URL警告", f"{message}\n确定要继续打开吗？",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+                )
+                if reply != QMessageBox.Yes:
+                    return
+            if sanitized_url:
+                url = sanitized_url
+            
             import webbrowser
             import time
             
@@ -1838,19 +2333,53 @@ class MainWindow(QWidget):
             url: 要添加的URL
         """
         try:
-            # 查找当前选中的URL项目信息
-            current_path = self.folder_tree.get_current_path()
+            # 2026-12-18 14:20 修改：S9 修复历史记录写入
+            # 原实现调用不存在的folder_tree.get_current_path()与bookmark_grid.get_all_items()，
+            # 改为递归遍历data_manager.data查找URL的名称与实际所在路径；未找到时回退网格当前路径
+            current_path = []
             url_name = "未知网站"
+            found = {"item": None, "path": None}
             
-            # 尝试从当前显示的书签中找到对应的URL信息
-            if hasattr(self, 'bookmark_grid') and self.bookmark_grid:
-                for item in self.bookmark_grid.get_all_items():
-                    if item.get('type') == 'url' and item.get('url') == url:
-                        url_name = item.get('name', '未知网站')
-                        break
+            def search_in_data(data, path):
+                if found["item"] is not None:
+                    return
+                if isinstance(data, dict):
+                    for key, item in data.items():
+                        if not isinstance(item, dict):
+                            continue
+                        if item.get("type") == "url" and item.get("url") == url:
+                            found["item"] = item
+                            found["path"] = list(path)
+                            return
+                        if item.get("type") == "folder" and isinstance(item.get("children"), (dict, list)):
+                            search_in_data(item["children"], path + [key])
+                elif isinstance(data, list):
+                    for item in data:
+                        if not isinstance(item, dict):
+                            continue
+                        if item.get("type") == "url" and item.get("url") == url:
+                            found["item"] = item
+                            found["path"] = list(path)
+                            return
+                        if item.get("type") == "folder" and isinstance(item.get("children"), (dict, list)):
+                            search_in_data(item["children"], path + [item.get("name", "")])
+            
+            app = getattr(self, "app", None)
+            data_manager = getattr(app, "data_manager", None) if app is not None else None
+            if data_manager is not None:
+                search_in_data(getattr(data_manager, "data", {}), [])
+            
+            if found["item"] is not None:
+                url_name = found["item"].get("name", "未知网站")
+                current_path = found["path"] or []
+            else:
+                # 未在书签库中找到时，回退使用当前网格显示路径
+                bookmark_grid = getattr(self, "bookmark_grid", None)
+                fallback_path = getattr(bookmark_grid, "current_path", None) if bookmark_grid is not None else None
+                current_path = list(fallback_path) if fallback_path else []
             
             # 构造历史记录项
-            history_urls = [(url, url_name, current_path if current_path else [])]
+            history_urls = [(url, url_name, current_path)]
             
             # 添加到历史记录
             if hasattr(self, 'blind_box_manager') and self.blind_box_manager:
@@ -1866,6 +2395,22 @@ class MainWindow(QWidget):
             url: 要打开的URL
         """
         try:
+            # 2026-12-18 13:32 修改：打开前统一调用validate_url校验，阻断危险协议（保持黑名单+警告确认既定策略）
+            from utils.url_utils import validate_url
+            is_valid, sanitized_url, message = validate_url(url)
+            if not is_valid:
+                QMessageBox.warning(self, "无效的URL", message)
+                return
+            if message:
+                reply = QMessageBox.question(
+                    self, "URL警告", f"{message}\n确定要继续打开吗？",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+                )
+                if reply != QMessageBox.Yes:
+                    return
+            if sanitized_url:
+                url = sanitized_url
+            
             import webbrowser
             import time
             
@@ -2094,3 +2639,4 @@ class MainWindow(QWidget):
         """窗口关闭事件"""
         self.closing.emit()
         event.accept()
+        # 2026-12-18 12:38 修改：删除文件前部重复定义的closeEvent，仅保留本处（冗余清理，行为不变）

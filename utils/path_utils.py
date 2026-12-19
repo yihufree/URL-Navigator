@@ -38,4 +38,8 @@ def get_language_file_path(language_code):
     Returns:
         str: 语言文件的绝对路径
     """
+    # 2026-12-18 14:15 修改：语言代码白名单校验，防止路径拼接/路径穿越读取任意JSON
+    allowed_languages = {"zh", "en", "ja", "de", "fr", "ko", "es"}
+    if not isinstance(language_code, str) or language_code not in allowed_languages:
+        language_code = "zh"
     return get_resource_path(os.path.join("languages", f"{language_code}.json"))

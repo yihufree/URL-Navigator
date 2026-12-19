@@ -2,8 +2,9 @@
 # -*- coding: utf-8 -*-
 
 import os
-import json
+# 2026-12-18 15:15 修改：移除未使用的 json 导入（原仅用于已删除的无调用配置导入/导出方法）
 import logging
+import copy  # 2026-12-18 14:05 修改：用于深拷贝默认配置，修复浅拷贝导致默认值被污染
 from PyQt5.QtCore import QSettings
 
 logger = logging.getLogger(__name__)
@@ -38,7 +39,9 @@ class Config:
             "favicon": {
                 "min_size": 16,
                 "prefer_size": 32,
-                "cache_days": 30
+                "cache_days": 30,
+                "allow_network": False,  # 2026-12-18 12:59 修改：新增联网获取图标/标题开关，默认关闭以保护隐私
+                "icon_source": "site"    # 2026-12-18 12:59 修改：图标来源可配置，site=仅目标网站，google=失败后使用Google服务
             },
             "advanced": {
                 "connection_timeout": 10,
@@ -97,6 +100,23 @@ class Config:
                 
                 self.config[section][key] = value
         
+        # 2026-12-18 14:05 修改：旧版默认备份目录（盘符根目录）迁移判断
+        # 仅当配置值仍为旧默认路径且旧目录不存在或为空时迁移到 ~/.url_navigator/backups；
+        # 若旧目录已有备份文件则保留原路径，避免用户已有备份失联
+        legacy_backup_dirs = {"c:\\urlnav", "d:\\urlnav"}
+        backup_dir = self.config.get("paths", {}).get("backup_dir", "")
+        if backup_dir and os.path.normcase(os.path.normpath(backup_dir)) in legacy_backup_dirs:
+            legacy_has_files = os.path.isdir(backup_dir) and bool(os.listdir(backup_dir))
+            if legacy_has_files:
+                logger.info(f"旧版备份目录 {backup_dir} 中已有备份文件，保留原路径")
+            else:
+                new_backup_dir = self.get_default_paths().get("backup_dir", "")
+                if new_backup_dir:
+                    self.config["paths"]["backup_dir"] = new_backup_dir
+                    self.settings.setValue("paths/backup_dir", new_backup_dir)
+                    self.settings.sync()
+                    logger.info(f"已将旧版默认备份目录迁移为: {new_backup_dir}")
+        
         logger.info("配置已加载")
     
     def save(self):
@@ -141,63 +161,21 @@ class Config:
         self.config[section][key] = value
         self.settings.setValue(f"{section}/{key}", value)
     
-    def export_to_json(self, file_path):
-        """
-        导出配置到JSON文件
-        
-        Args:
-            file_path: JSON文件路径
-        """
-        try:
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(self.config, f, indent=4, ensure_ascii=False)
-            logger.info(f"配置已导出到 {file_path}")
-            return True
-        except Exception as e:
-            logger.error(f"导出配置失败: {e}")
-            return False
-    
-    def import_from_json(self, file_path):
-        """
-        从JSON文件导入配置
-        
-        Args:
-            file_path: JSON文件路径
-        """
-        try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                imported_config = json.load(f)
-            
-            # 更新配置
-            for section, options in imported_config.items():
-                if section not in self.config:
-                    self.config[section] = {}
-                
-                for key, value in options.items():
-                    self.config[section][key] = value
-                    self.settings.setValue(f"{section}/{key}", value)
-            
-            logger.info(f"配置已从 {file_path} 导入")
-            return True
-        except Exception as e:
-            logger.error(f"导入配置失败: {e}")
-            return False
+    # 2026-12-18 15:15 修改：删除全仓无调用的 export_to_json/import_from_json（配置导入实际走 utils/config_manager.py 的 ConfigManager）
     
     def reset_to_defaults(self):
         """重置为默认配置"""
-        self.config = self.defaults.copy()
+        self.config = copy.deepcopy(self.defaults)  # 2026-12-18 14:05 修改：深拷贝默认配置，避免后续修改污染self.defaults
         self.save()
         logger.info("配置已重置为默认值")
     
     def get_default_paths(self):
         """获取默认路径配置"""
-        import platform
-        
         # 用户主目录下的应用数据目录
         user_data_dir = os.path.join(os.path.expanduser("~"), ".url_navigator")
         
-        # 检查D盘是否存在（Windows系统）
-        backup_dir = "D:\\urlnav" if (platform.system() == "Windows" and os.path.exists("D:\\")) else "C:\\urlnav"
+        # 2026-12-18 14:05 修改：默认备份目录改为用户目录下 ~/.url_navigator/backups，避免写入盘符根目录
+        backup_dir = os.path.join(user_data_dir, "backups")
         
         return {
             "data_file": os.path.join(user_data_dir, "bookmarks.json"),

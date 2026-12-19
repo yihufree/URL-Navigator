@@ -8,12 +8,16 @@ import sys
 import os
 import json
 
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, PROJECT_ROOT)  # 2026-03-31 00:00 P2整改：统一测试脚本从项目根目录导入模块，避免 tests 目录直接执行时导入失败
+LANGUAGE_DIR = os.path.join(PROJECT_ROOT, "languages")
+
 def test_language_files_completeness():
     """测试语言文件的完整性"""
     print("=== 测试语言文件完整性 ===")
     
     # 读取中文文件作为参考
-    with open("languages/zh.json", 'r', encoding='utf-8') as f:
+    with open(os.path.join(LANGUAGE_DIR, "zh.json"), 'r', encoding='utf-8') as f:
         zh_data = json.load(f)
     
     # 获取所有键
@@ -34,7 +38,7 @@ def test_language_files_completeness():
     
     for lang in languages:
         try:
-            with open(f"languages/{lang}.json", 'r', encoding='utf-8') as f:
+            with open(os.path.join(LANGUAGE_DIR, f"{lang}.json"), 'r', encoding='utf-8') as f:
                 lang_data = json.load(f)
             
             lang_keys = set(get_all_keys(lang_data))

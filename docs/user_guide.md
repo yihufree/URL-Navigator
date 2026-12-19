@@ -100,7 +100,7 @@ Enable Edit Lock Mode to prevent accidental changes:
 ### Common Issues
 
 - **Bookmark Import Fails**: Ensure your browser's bookmarks are exported in a supported format
-- **Missing Favicons**: Check your internet connection, as favicons are downloaded from websites
+- **Missing Favicons**: Network favicon fetching is disabled by default; enable it in Settings → Network & Icon and check your internet connection if you want site icons to be downloaded automatically
 - **Performance Issues**: Large bookmark collections may cause slowdowns, consider organizing into more folders
 
 ### Support
@@ -108,4 +108,4 @@ Enable Edit Lock Mode to prevent accidental changes:
 If you encounter any issues not covered in this guide:
 - Check the FAQ on our website
 - Visit our GitHub repository to search for or report issues
-- Contact support at support@urlnavigator.example.com 
+- Open an issue at <https://github.com/yihufree/URL-Navigator/issues>

@@ -9,13 +9,17 @@ from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, 
     QLineEdit, QPushButton, QFormLayout, QDialogButtonBox,
     QListWidget, QListWidgetItem, QAbstractItemView, QComboBox, QFileDialog, QTreeWidget, QTreeWidgetItem, QMenu, QAction, QWidget, QSizePolicy,
-    QMessageBox, QTabWidget, QGroupBox, QGridLayout, QTableWidget, QTableWidgetItem, QHeaderView, QTextEdit
+    QMessageBox, QTabWidget, QGroupBox, QGridLayout, QTableWidget, QTableWidgetItem, QHeaderView, QTextEdit,
+    QCheckBox  # 2026-12-18 12:59 修改：网络与图标设置选项卡需要复选框
 )
 from PyQt5.QtCore import Qt, QSize
 from PyQt5.QtGui import QIcon, QFont
 from ui.icons import icon_provider
 from datetime import datetime
 from utils.language_manager import language_manager
+from utils.password_manager import PasswordManager
+from ui.password_dialogs import PasswordSettingsWidget
+from utils.url_utils import validate_url  # 2026-12-18 13:55 修改：添加/编辑网址前统一校验URL协议与格式
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +199,20 @@ class AddUrlDialog(QDialog):
                 QMessageBox.warning(self, "信息不完整", "请输入网址信息")
                 return
         
+        # 2026-12-18 13:55 修改：先校验URL，避免用不安全/无效URL自动抓取图标与标题
+        is_valid, sanitized_url, url_message = validate_url(url)
+        if not is_valid:
+            QMessageBox.warning(self, "无效网址", url_message)
+            return
+        if url_message:
+            reply = QMessageBox.question(
+                self, "协议确认", f"{url_message}\n是否继续保存？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            )
+            if reply != QMessageBox.Yes:
+                return
+        url = sanitized_url or url
+        
         # 2. 检查名称是否为空，如果为空，尝试自动获取
         if not name:
             # 如果未尝试自动获取，先尝试获取网站标题和图标
@@ -209,8 +227,8 @@ class AddUrlDialog(QDialog):
                     if title:
                         self.name_edit.setText(title)
                         name = title
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning(f"自动获取网站标题/图标失败: {e}")  # 2026-12-18 13:55 修改：异常记录日志，不再静默pass
                     
                 # 标记已自动获取
                 self.auto_get_favicon_done = True
@@ -307,6 +325,20 @@ class EditUrlDialog(AddUrlDialog):
                 QMessageBox.warning(self, "信息不完整", "请输入网址信息")
                 return
         
+        # 2026-12-18 13:55 修改：编辑网址同样先校验URL，避免用不安全/无效URL自动抓取图标与标题
+        is_valid, sanitized_url, url_message = validate_url(url)
+        if not is_valid:
+            QMessageBox.warning(self, "无效网址", url_message)
+            return
+        if url_message:
+            reply = QMessageBox.question(
+                self, "协议确认", f"{url_message}\n是否继续保存？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            )
+            if reply != QMessageBox.Yes:
+                return
+        url = sanitized_url or url
+        
         # 2. 检查名称是否为空，如果为空，尝试自动获取
         if not name:
             # 如果未尝试自动获取，先尝试获取网站标题和图标
@@ -321,8 +353,8 @@ class EditUrlDialog(AddUrlDialog):
                     if title:
                         self.name_edit.setText(title)
                         name = title
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning(f"自动获取网站标题/图标失败: {e}")  # 2026-12-18 13:55 修改：异常记录日志，不再静默pass
                     
                 # 标记已自动获取
                 self.auto_get_favicon_done = True
@@ -427,9 +459,17 @@ class AddFolderDialog(QDialog):
         # 设置布局
         self.setLayout(layout)
     
+    def accept(self):
+        """验证文件夹名称后接受"""
+        # 2026-12-18 13:55 修改：校验文件夹名称非空（去除首尾空白），避免创建空名或纯空白名称文件夹
+        if not self.name_edit.text().strip():
+            QMessageBox.warning(self, "警告", "请输入文件夹名称！")
+            return
+        super().accept()
+    
     def get_folder_name(self):
         """获取文件夹名称"""
-        return self.name_edit.text()
+        return self.name_edit.text().strip()  # 2026-12-18 13:55 修改：返回去除首尾空白后的文件夹名称
 
 
 class EditFolderDialog(AddFolderDialog):
@@ -480,7 +520,7 @@ class SearchDialog(QDialog):
         
         # 创建结果标签
         result_label = QLabel(f"找到 {len(self.results)} 个匹配项")
-        result_label.setStyleSheet("font-weight: bold;")
+        result_label.setStyleSheet("font-weight: bold; color: #111827;")  # 2026-04-01 00:00 外观：统一Win11清爽浅色主题文字颜色
         layout.addWidget(result_label)
         
         # 创建结果列表
@@ -491,16 +531,19 @@ class SearchDialog(QDialog):
             QListWidget::item { 
                 padding: 8px 4px; 
                 min-height: 48px;
-                border-bottom: 1px solid #e0e0e0;
+                border-bottom: 1px solid #e5e7eb;
             }
             QListWidget::item:selected {
-                background-color: #e6f0fa;
-                border: 1px solid #99c2ff;
+                background-color: #e7f3ff;
+                border: 1px solid #b6d8ff;
             }
             QListWidget {
                 font-size: 10pt;
+                background: #ffffff;
+                border: 1px solid #e5e7eb;
+                border-radius: 10px;
             }
-        """)
+        """)  # 2026-04-01 00:00 外观：搜索结果列表样式与Win11清爽浅色主题统一
         # 设置垂直滚动条始终显示，避免选择时宽度变化
         self.results_list.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         layout.addWidget(self.results_list)
@@ -537,7 +580,7 @@ class SearchDialog(QDialog):
             
             # 创建名称标签 - 靠左显示
             name_label = QLabel(result['name'])
-            name_label.setStyleSheet("font-weight: bold; color: #000;")
+            name_label.setStyleSheet("font-weight: bold; color: #111827;")  # 2026-04-01 00:00 外观：统一Win11清爽浅色主题文字颜色
             name_label.setMinimumWidth(150)  # 设置最小宽度
             # 移除最大宽度限制，允许名称完整显示
             name_label.setMaximumWidth(450)  # 设置最大宽度
@@ -553,7 +596,7 @@ class SearchDialog(QDialog):
             
             # 创建路径标签 - 靠左显示，使用暗灰色
             path_label = QLabel(f"  ▶ 网址位置: {path_display}")
-            path_label.setStyleSheet("color: #666;")
+            path_label.setStyleSheet("color: #6b7280;")  # 2026-04-01 00:00 外观：统一Win11清爽浅色主题次要文字颜色
             path_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)  # 右对齐和垂直居中
             path_label.setMinimumWidth(150)  # 设置最小宽度
             path_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)  # 路径标签固定大小
@@ -730,18 +773,18 @@ class SearchDialog(QDialog):
                 # 根据选择状态设置样式
                 if i in selected_indexes:
                     # 选中状态样式
-                    widget.setStyleSheet("background-color: #e6f0fa;")
+                    widget.setStyleSheet("background-color: #e7f3ff;")  # 2026-04-01 00:00 外观：选中背景与主题一致
                     if name_label:
-                        name_label.setStyleSheet("font-weight: bold; color: #000066;")
+                        name_label.setStyleSheet("font-weight: bold; color: #111827;")  # 2026-04-01 00:00 外观：统一文字颜色
                     if path_label:
-                        path_label.setStyleSheet("color: #333366;")
+                        path_label.setStyleSheet("color: #374151;")  # 2026-04-01 00:00 外观：统一次要文字颜色
                 else:
                     # 未选中状态样式
                     widget.setStyleSheet("")
                     if name_label:
-                        name_label.setStyleSheet("font-weight: bold; color: #000;")
+                        name_label.setStyleSheet("font-weight: bold; color: #111827;")  # 2026-04-01 00:00 外观：统一文字颜色
                     if path_label:
-                        path_label.setStyleSheet("color: #666;")
+                        path_label.setStyleSheet("color: #6b7280;")  # 2026-04-01 00:00 外观：统一次要文字颜色
     
     def _on_item_double_clicked(self, item):
         """处理项目双击事件"""
@@ -819,6 +862,8 @@ class SearchDialog(QDialog):
         import webbrowser
         from utils.url_utils import validate_url
         history_urls = []  # 用于收集需要添加到历史记录的URL
+        # 2026-12-18 15:00 修改：增加标记，记录本次是否有URL被规范化，便于循环结束后统一落盘
+        url_changed = False
         
         for result in url_items:
             url = result["item"]["url"]
@@ -828,8 +873,15 @@ class SearchDialog(QDialog):
             if is_valid:
                 # 更新为清理后的URL
                 if sanitized_url != url:
+                    # 2026-12-18 15:00 修改：QListWidgetItem.data返回的是副本，需按父路径+名称写回data_manager中的真实数据项，否则规范化结果不会进入内存数据
                     result["item"]["url"] = sanitized_url
+                    parent_container = self.data_manager.get_item_at_path(result["path"][:-1]) if self.data_manager is not None else None
+                    if isinstance(parent_container, dict) and result["path"]:
+                        real_item = parent_container.get(result["path"][-1])
+                        if isinstance(real_item, dict):
+                            real_item["url"] = sanitized_url
                     url = sanitized_url
+                    url_changed = True  # 2026-12-18 15:00 修改：标记URL已被规范化
                 
                 # 打开URL
                 webbrowser.open(url)
@@ -839,6 +891,14 @@ class SearchDialog(QDialog):
                 name = result["item"].get("name", "未知网站")
                 path = result["path"][:-1] if result["path"] else []  # 去掉最后一个元素（项目名称）
                 history_urls.append((url, name, path))
+        
+        # 2026-12-18 15:00 修改：规范化URL写回后落盘并通知刷新，修复重启后规范化结果丢失
+        if url_changed and self.data_manager is not None:
+            try:
+                self.data_manager.save()
+                self.data_manager.data_changed.emit()
+            except Exception as e:
+                logger.error(f"保存规范化URL失败: {e}")
         
         # 添加到历史记录
         if history_urls:
@@ -1079,7 +1139,7 @@ class SettingsDialog(QDialog):
         self.app = app
         self.selected_language_code = language_manager.get_current_language()  # 初始化为当前语言
         self.setWindowTitle(language_manager.tr("dialogs.settings_title"))
-        self.setMinimumWidth(600)
+        self.setMinimumWidth(990)
         
         # 初始化配置管理器
         try:
@@ -1088,6 +1148,9 @@ class SettingsDialog(QDialog):
         except ImportError:
             logger.warning("配置管理器不可用")
             self.config_manager = None
+        
+        # 初始化密码管理器
+        self.password_manager = PasswordManager()
         
         self.init_ui()
 
@@ -1138,11 +1201,11 @@ class SettingsDialog(QDialog):
         backup_layout = QHBoxLayout(); backup_layout.addWidget(self.backup_dir_edit); backup_layout.addWidget(backup_btn)
         
         # 添加到表单
-        basic_form.addRow(language_manager.tr("settings.data_file_label"), data_layout)
-        basic_form.addRow(language_manager.tr("settings.icon_folder_label"), icon_layout)
-        basic_form.addRow(language_manager.tr("settings.log_file_label"), log_layout)
-        basic_form.addRow("历史记录文件：", history_layout)
-        basic_form.addRow(language_manager.tr("settings.backup_folder_label"), backup_layout)
+        basic_form.addRow("数据文件 Data File：", data_layout)
+        basic_form.addRow("图标文件夹 Icon Folder：", icon_layout)
+        basic_form.addRow("日志文件 Log File：", log_layout)
+        basic_form.addRow("历史记录文件 History File：", history_layout)
+        basic_form.addRow("备份文件夹 Backup Folder：", backup_layout)
         
         # 添加备份说明
         backup_info = QLabel(language_manager.tr("settings.backup_info"))
@@ -1188,9 +1251,9 @@ class SettingsDialog(QDialog):
         temp_layout = QHBoxLayout(); temp_layout.addWidget(self.temp_dir_edit); temp_layout.addWidget(temp_btn)
         
         # 添加到表单
-        advanced_form.addRow("导出目录：", export_layout)
-        advanced_form.addRow("导入目录：", import_layout)
-        advanced_form.addRow("临时文件目录：", temp_layout)
+        advanced_form.addRow("导出目录 Export Directory：", export_layout)
+        advanced_form.addRow("导入目录 Import Directory：", import_layout)
+        advanced_form.addRow("临时文件目录 Temp Directory：", temp_layout)
         
         # 高级路径说明
         advanced_paths_info = QLabel("高级路径设置说明：\n" +
@@ -1222,7 +1285,7 @@ class SettingsDialog(QDialog):
         self.language_combo.currentTextChanged.connect(self._on_language_changed)
         
         # 添加到表单
-        language_form.addRow(language_manager.tr("settings.language_label"), self.language_combo)
+        language_form.addRow("界面语言 Interface Language：", self.language_combo)
         
         # 语言设置说明
         language_info = QLabel("语言设置说明：\n" +
@@ -1234,15 +1297,52 @@ class SettingsDialog(QDialog):
         language_layout.addWidget(language_info)
         language_layout.addStretch(1)
         
+        # 2026-12-18 12:59 修改：新增“网络与图标”选项卡，允许关闭联网获取并配置图标来源
+        network_tab = QWidget()
+        network_layout = QVBoxLayout(network_tab)
+        network_form = QFormLayout()
+        
+        self.favicon_network_checkbox = QCheckBox("允许联网获取网站图标与标题（默认关闭）")
+        self.favicon_network_checkbox.setChecked(bool(self.app.config.get("favicon", "allow_network", False)))
+        self.favicon_network_checkbox.setToolTip("关闭后不会向目标网站或第三方图标服务发起请求，仅使用本地缓存与默认图标")
+        
+        self.favicon_source_combo = QComboBox()
+        self.favicon_source_combo.addItem("仅从目标网站获取（不使用第三方服务）", "site")
+        self.favicon_source_combo.addItem("目标网站失败后使用 Google Favicon 服务", "google")
+        current_icon_source = str(self.app.config.get("favicon", "icon_source", "site")).lower()
+        source_index = self.favicon_source_combo.findData(current_icon_source)
+        if source_index >= 0:
+            self.favicon_source_combo.setCurrentIndex(source_index)
+        
+        network_form.addRow("联网获取图标/标题：", self.favicon_network_checkbox)
+        network_form.addRow("图标来源：", self.favicon_source_combo)
+        
+        network_info = QLabel("网络与图标设置说明：\n" +
+            "1. 默认关闭联网获取，添加或编辑网址时不会自动访问网络获取图标和标题。\n" +
+            "2. 关闭状态下仅使用本地缓存图标或默认图标；如需获取可临时打开本开关。\n" +
+            "3. 图标来源选择“仅从目标网站获取”时不会向 Google 发送域名。")
+        network_info.setWordWrap(True)
+        
+        network_layout.addLayout(network_form)
+        network_layout.addWidget(network_info)
+        network_layout.addStretch(1)
+        
+        # 创建密码设置选项卡
+        password_tab = self._create_password_tab()
+        
         # 添加选项卡到选项卡控件
-        tab_widget.addTab(basic_paths_tab, "基本路径")
-        tab_widget.addTab(advanced_paths_tab, "高级路径")
-        tab_widget.addTab(language_tab, "语言设置")
+        tab_widget.addTab(basic_paths_tab, "基本路径 Basic Paths")
+        tab_widget.addTab(advanced_paths_tab, "高级路径 Advanced Paths")
+        tab_widget.addTab(language_tab, "语言设置 Language Settings")
+        tab_widget.addTab(network_tab, "网络与图标 Network & Icon")  # 2026-12-18 12:59 修改：挂载网络与图标设置页
         
         # 如果配置管理器可用，添加配置管理选项卡
         if self.config_manager:
             config_management_tab = self._create_config_management_tab()
-            tab_widget.addTab(config_management_tab, "配置管理")
+            tab_widget.addTab(config_management_tab, "配置管理 Config Management")
+        
+        # 将密码设置选项卡放在配置管理选项卡的右侧
+        tab_widget.addTab(password_tab, "密码设置 Password Settings")
         
         # 添加选项卡控件到主布局
         layout.addWidget(tab_widget)
@@ -1252,6 +1352,12 @@ class SettingsDialog(QDialog):
         button_box.accepted.connect(self._save)
         button_box.rejected.connect(self.reject)
         button_box.button(QDialogButtonBox.Reset).clicked.connect(self._reset_to_defaults)
+        
+        # 设置按钮文字为中英文双语
+        button_box.button(QDialogButtonBox.Save).setText("保存 Save")
+        button_box.button(QDialogButtonBox.Cancel).setText("取消 Cancel")
+        button_box.button(QDialogButtonBox.Reset).setText("重置 Reset")
+        
         layout.addWidget(button_box)
         
         self.setLayout(layout)
@@ -1299,12 +1405,7 @@ class SettingsDialog(QDialog):
                 "temp_dir": self.temp_dir_edit.text().strip()
             }
             
-            # 过滤空值，使用默认路径
-            filtered_paths = {}
-            for key, value in paths_dict.items():
-                if value:  # 只保存非空路径
-                    filtered_paths[key] = value
-            
+            # 2026-12-18 15:00 修改：删除未使用的临时变量filtered_paths，无效路径已由下方 set_paths 的空值回退逻辑处理
             # 使用新的set_paths方法
             self.app.set_paths(
                 data_file=paths_dict["data_file"] or self.app.config.get_path("data_file"),
@@ -1316,6 +1417,11 @@ class SettingsDialog(QDialog):
                 import_dir=paths_dict["import_dir"] or self.app.config.get_path("import_dir"),
                 temp_dir=paths_dict["temp_dir"] or self.app.config.get_path("temp_dir")
             )
+            
+            # 2026-12-18 12:59 修改：保存联网获取图标/标题开关与图标来源
+            self.app.config.set("favicon", "allow_network", bool(self.favicon_network_checkbox.isChecked()))
+            self.app.config.set("favicon", "icon_source", self.favicon_source_combo.currentData() or "site")
+            self.app.config.save()
             
             # 保存并切换语言设置
             if hasattr(self, 'selected_language_code') and self.selected_language_code:
@@ -1372,6 +1478,13 @@ class SettingsDialog(QDialog):
                 self.export_dir_edit.setText(default_paths.get("export_dir", ""))
                 self.import_dir_edit.setText(default_paths.get("import_dir", ""))
                 self.temp_dir_edit.setText(default_paths.get("temp_dir", ""))
+                # 2026-12-18 12:59 修改：重置时同时恢复网络与图标默认项（关闭联网、仅目标网站）
+                if hasattr(self, 'favicon_network_checkbox'):
+                    self.favicon_network_checkbox.setChecked(False)
+                if hasattr(self, 'favicon_source_combo'):
+                    idx = self.favicon_source_combo.findData("site")
+                    if idx >= 0:
+                        self.favicon_source_combo.setCurrentIndex(idx)
                 
                 logger.info("路径设置已重置为默认值")
                 
@@ -1380,40 +1493,60 @@ class SettingsDialog(QDialog):
             from PyQt5.QtWidgets import QMessageBox
             QMessageBox.warning(self, "错误", f"重置失败: {str(e)}")
     
+    def _create_password_tab(self):
+        """创建密码设置选项卡"""
+        try:
+            password_widget = PasswordSettingsWidget(
+                parent=self,
+                language_manager=language_manager,
+                password_manager=self.password_manager
+            )
+            return password_widget
+        except Exception as e:
+            logger.error(f"创建密码设置选项卡失败: {e}")
+            # 如果创建失败，返回一个简单的错误提示界面
+            tab = QWidget()
+            layout = QVBoxLayout(tab)
+            error_label = QLabel(f"密码设置功能暂时不可用: {str(e)}")
+            error_label.setWordWrap(True)
+            layout.addWidget(error_label)
+            layout.addStretch()
+            return tab
+    
     def _create_config_management_tab(self):
         """创建配置管理选项卡"""
         tab = QWidget()
         layout = QVBoxLayout(tab)
         
         # 导入导出组
-        import_export_group = QGroupBox("配置导入导出")
+        import_export_group = QGroupBox("配置导入导出 Config Import/Export")
         import_export_layout = QGridLayout(import_export_group)
         
         # 导出配置
-        export_btn = QPushButton("导出配置")
+        export_btn = QPushButton("导出配置 Export Config")
         export_btn.clicked.connect(self._export_config)
-        import_export_layout.addWidget(QLabel("导出当前配置到文件:"), 0, 0)
+        import_export_layout.addWidget(QLabel("导出当前配置到文件 Export current config to file:"), 0, 0)
         import_export_layout.addWidget(export_btn, 0, 1)
         
         # 导入配置
-        import_btn = QPushButton("导入配置")
+        import_btn = QPushButton("导入配置 Import Config")
         import_btn.clicked.connect(self._import_config)
-        import_export_layout.addWidget(QLabel("从文件导入配置:"), 1, 0)
+        import_export_layout.addWidget(QLabel("从文件导入配置 Import config from file:"), 1, 0)
         import_export_layout.addWidget(import_btn, 1, 1)
         
         layout.addWidget(import_export_group)
         
         # 备份管理组
-        backup_group = QGroupBox("配置备份管理")
+        backup_group = QGroupBox("配置备份管理 Config Backup Management")
         backup_layout = QVBoxLayout(backup_group)
         
         # 备份按钮
         backup_btn_layout = QHBoxLayout()
-        create_backup_btn = QPushButton("创建备份")
+        create_backup_btn = QPushButton("创建备份 Create Backup")
         create_backup_btn.clicked.connect(self._create_backup)
         backup_btn_layout.addWidget(create_backup_btn)
         
-        clean_backup_btn = QPushButton("清理旧备份")
+        clean_backup_btn = QPushButton("清理旧备份 Clean Old Backups")
         clean_backup_btn.clicked.connect(self._clean_backups)
         backup_btn_layout.addWidget(clean_backup_btn)
         backup_btn_layout.addStretch()
@@ -1423,7 +1556,7 @@ class SettingsDialog(QDialog):
         # 备份列表
         self.backup_table = QTableWidget()
         self.backup_table.setColumnCount(3)
-        self.backup_table.setHorizontalHeaderLabels(["备份名称", "创建时间", "操作"])
+        self.backup_table.setHorizontalHeaderLabels(["备份名称 Backup Name", "创建时间 Created Time", "操作 Actions"])
         self.backup_table.horizontalHeader().setStretchLastSection(True)
         self.backup_table.setSelectionBehavior(QTableWidget.SelectRows)
         backup_layout.addWidget(self.backup_table)
@@ -1431,10 +1564,10 @@ class SettingsDialog(QDialog):
         layout.addWidget(backup_group)
         
         # 配置验证组
-        validation_group = QGroupBox("配置验证")
+        validation_group = QGroupBox("配置验证 Config Validation")
         validation_layout = QVBoxLayout(validation_group)
         
-        validate_btn = QPushButton("验证当前配置")
+        validate_btn = QPushButton("验证当前配置 Validate Current Config")
         validate_btn.clicked.connect(self._validate_config)
         validation_layout.addWidget(validate_btn)
         
@@ -1613,6 +1746,7 @@ class SettingsDialog(QDialog):
             self.data_file_edit.setText(paths.get("data_file", ""))
             self.icon_dir_edit.setText(paths.get("icons_dir", ""))
             self.log_file_edit.setText(paths.get("log_file", ""))
+            self.history_file_edit.setText(paths.get("history_file", ""))  # 2026-12-18 13:55 修改：刷新UI时同步历史记录文件路径，修复漏刷新
             self.backup_dir_edit.setText(paths.get("backup_dir", ""))
             self.export_dir_edit.setText(paths.get("export_dir", ""))
             self.import_dir_edit.setText(paths.get("import_dir", ""))
@@ -1648,7 +1782,7 @@ class SettingsDialog(QDialog):
 class ExportDialog(QDialog):
     def __init__(self, parent=None, default_dir=None, current_path=None):
         super().__init__(parent)
-        self.setWindowTitle("导出书签/数据/日志")
+        self.setWindowTitle("导出书签/数据/日志 Export Bookmarks/Data/Logs")
         # 增加窗口尺寸
         self.resize(550, 320)
         self.selected_type = None
@@ -1691,7 +1825,7 @@ class ExportDialog(QDialog):
         layout.setContentsMargins(15, 20, 15, 20)  # 增加边距
         
         # 标题标签
-        title_label = QLabel("请选择要导出的内容类型和保存位置")
+        title_label = QLabel("请选择要导出的内容类型和保存位置 Please select content type and save location")
         title_label.setFont(QFont(font.family(), 11, QFont.Bold))
         title_label.setAlignment(Qt.AlignCenter)
         layout.addWidget(title_label)
@@ -1708,7 +1842,7 @@ class ExportDialog(QDialog):
         field_width = 410  # 设置一个统一的宽度变量
         
         # 数据导出范围
-        scope_label = QLabel("数据导出范围：")
+        scope_label = QLabel("数据导出范围 Export Scope：")
         scope_layout = QHBoxLayout()
         scope_layout.setSpacing(10)
         scope_layout.setContentsMargins(0, 0, 0, 0)
@@ -1716,12 +1850,12 @@ class ExportDialog(QDialog):
         self.scope_combo = QComboBox()
         self.scope_combo.setMinimumHeight(28)
         self.scope_combo.setFixedWidth(200)  # 使用固定宽度
-        self.scope_combo.addItems(["全部导出", "导出部分数据"])
+        self.scope_combo.addItems(["全部导出 Export All", "导出部分数据 Export Partial Data"])
         button_font = QFont(font.family(), 10)
         self.scope_combo.setFont(button_font)
         
         # 添加选择目录按钮
-        self.select_folder_btn = QPushButton("选择需要导出的书签目录")
+        self.select_folder_btn = QPushButton("选择需要导出的书签目录 Select Folder")
         self.select_folder_btn.setMinimumHeight(28)
         self.select_folder_btn.setFont(button_font)
         self.select_folder_btn.setFixedWidth(200)  # 使用固定宽度，确保对齐
@@ -1739,7 +1873,7 @@ class ExportDialog(QDialog):
         # 创建一个粗体字体用于显示选中的文件夹
         bold_font = QFont(font.family(), 10, QFont.Bold)
         self.selected_folder_label.setFont(bold_font)
-        self.selected_folder_label.setStyleSheet("color: #000;")  # 设置为黑色
+        self.selected_folder_label.setStyleSheet("color: #111827;")  # 2026-04-01 00:00 外观：统一Win11清爽浅色主题文字颜色
         # 为选中的文件夹标签创建一个专门的行
         folder_layout = QHBoxLayout()
         folder_layout.setContentsMargins(135, 5, 0, 5)  # 左边距与标签对齐，调整上下边距
@@ -1750,16 +1884,16 @@ class ExportDialog(QDialog):
         form_layout.addRow(empty_label, folder_layout)
         
         # 导出类型选择
-        type_label = QLabel("导出文件类型：")
+        type_label = QLabel("导出文件类型 File Type：")
         self.type_combo = QComboBox()
         self.type_combo.setMinimumHeight(28)
         self.type_combo.setFixedWidth(field_width)  # 使用固定宽度
-        self.type_combo.addItems(["HTML书签文件", "原型数据文件（JSON）", "日志文件"])
+        self.type_combo.addItems(["HTML书签文件 HTML Bookmarks", "原型数据文件（JSON） JSON Data File", "日志文件 Log File"])
         self.type_combo.setFont(button_font)
         form_layout.addRow(type_label, self.type_combo)
         
         # 路径选择
-        path_label = QLabel("导出文件位置：")
+        path_label = QLabel("导出文件位置 Export Location：")
         path_layout = QHBoxLayout()
         path_layout.setSpacing(10)
         path_layout.setContentsMargins(0, 0, 0, 0)
@@ -1769,7 +1903,7 @@ class ExportDialog(QDialog):
         self.path_edit.setFixedWidth(330)  # 使用固定宽度
         self.path_edit.setText(self.default_dir)  # 只显示目录，不含文件名
         
-        browse_btn = QPushButton("浏览...")
+        browse_btn = QPushButton("浏览... Browse")
         browse_btn.setMinimumHeight(28)
         browse_btn.setFixedWidth(70)
         browse_btn.setFont(button_font)
@@ -1782,7 +1916,7 @@ class ExportDialog(QDialog):
         form_layout.addRow(path_label, path_layout)
         
         # 文件名选择
-        filename_label = QLabel("导出文件名称：")
+        filename_label = QLabel("导出文件名称 File Name：")
         self.filename_edit = QLineEdit()
         self.filename_edit.setMinimumHeight(28)
         self.filename_edit.setFixedWidth(field_width)  # 使用固定宽度
@@ -1793,7 +1927,7 @@ class ExportDialog(QDialog):
         # 按钮布局
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(15)  # 增加按钮之间的间距
-        export_all_btn = QPushButton("导出全部书签（HTML\\JSON）和日志3个文件")
+        export_all_btn = QPushButton("导出全部书签（HTML\\JSON）和日志3个文件 Export All Files")
         export_all_btn.setMinimumHeight(32)  # 增加按钮高度
         export_all_btn.setFont(QFont(button_font.family(), 10, QFont.Bold))
         export_all_btn.clicked.connect(self.accept_all)
@@ -1801,13 +1935,13 @@ class ExportDialog(QDialog):
         
         btn_layout.addStretch(1)
         
-        ok_btn = QPushButton("导出")
+        ok_btn = QPushButton("导出 Export")
         ok_btn.setMinimumHeight(32)  # 增加按钮高度
         ok_btn.setMinimumWidth(80)   # 设置按钮宽度
         ok_btn.setFont(button_font)
         ok_btn.clicked.connect(self.accept)
         
-        cancel_btn = QPushButton("取消")
+        cancel_btn = QPushButton("取消 Cancel")
         cancel_btn.setMinimumHeight(32)  # 增加按钮高度
         cancel_btn.setMinimumWidth(80)   # 设置按钮宽度
         cancel_btn.setFont(button_font)
@@ -1818,9 +1952,9 @@ class ExportDialog(QDialog):
         layout.addLayout(btn_layout)
 
         # 说明文字
-        help_text = QLabel("注：导出的文件将根据导出设置命名保存到指定位置")
+        help_text = QLabel("注：导出的文件将根据导出设置命名保存到指定位置 Note: Files will be saved with names based on export settings")
         help_text.setAlignment(Qt.AlignCenter)
-        help_text.setStyleSheet("color: #666;")
+        help_text.setStyleSheet("color: #6b7280;")  # 2026-04-01 00:00 外观：统一Win11清爽浅色主题次要文字颜色
         layout.addWidget(help_text)
 
         # 连接信号
@@ -1836,10 +1970,14 @@ class ExportDialog(QDialog):
             if self.current_path and not self.selected_folder:
                 folder_name = self.current_path[-1] if self.current_path else ""
                 self.selected_folder = folder_name
-                self.selected_folder_label.setText(f"已选择导出目录: {folder_name}")
+                # 2026-12-18 13:40 修改：默认使用当前路径时同步设置export_directory，修复导出部分数据时目录为None必失败
+                self.export_directory = list(self.current_path)
+                self.selected_folder_label.setText(f"已选择导出目录 Selected Folder: {folder_name}")
         else:
             self.select_folder_btn.setEnabled(False)
             self.selected_folder = None
+            # 2026-12-18 13:40 修改：切回全部导出时清空export_directory，避免残留上次选择
+            self.export_directory = None
             self.selected_folder_label.setText("")
         self._update_default_name()
 
@@ -1856,7 +1994,7 @@ class ExportDialog(QDialog):
                 if selected_path:
                     self.selected_folder = selected_path[-1]
                     self.export_directory = selected_path
-                    self.selected_folder_label.setText(f"已选择导出目录: {self.selected_folder}")
+                    self.selected_folder_label.setText(f"已选择导出目录 Selected Folder: {self.selected_folder}")
                     self._update_default_name()
 
     def _update_default_name(self):
@@ -1883,7 +2021,7 @@ class ExportDialog(QDialog):
 
     def _browse(self):
         """选择导出文件夹位置"""
-        directory = QFileDialog.getExistingDirectory(self, "选择导出文件夹", self.path_edit.text())
+        directory = QFileDialog.getExistingDirectory(self, "选择导出文件夹 Select Export Folder", self.path_edit.text())
         if directory:
             self.path_edit.setText(directory)
             self._update_default_name()  # 更新文件名
@@ -1917,7 +2055,7 @@ class ExportDialog(QDialog):
 class SelectFolderDialog(QDialog):
     def __init__(self, data_manager, current_path=None, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("选择要导出的书签目录")
+        self.setWindowTitle("选择要导出的书签目录 Select Bookmark Folder to Export")
         self.resize(350, 500)
         self.data_manager = data_manager
         self.current_path = current_path
@@ -1935,9 +2073,9 @@ class SelectFolderDialog(QDialog):
         
         # 按钮
         btn_layout = QHBoxLayout()
-        ok_btn = QPushButton("确定")
+        ok_btn = QPushButton("确定 OK")
         ok_btn.clicked.connect(self.accept)
-        cancel_btn = QPushButton("取消")
+        cancel_btn = QPushButton("取消 Cancel")
         cancel_btn.clicked.connect(self.reject)
         btn_layout.addStretch(1)
         btn_layout.addWidget(ok_btn)

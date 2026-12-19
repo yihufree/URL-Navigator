@@ -6,14 +6,13 @@ import sys
 import logging
 from PyQt5.QtGui import QIcon, QPixmap
 from PyQt5.QtCore import QSize
+from utils.path_utils import get_resource_path
 
 logger = logging.getLogger(__name__)
 
 def resource_path(relative_path):
     """获取资源文件的绝对路径，兼容开发环境和PyInstaller打包后环境"""
-    if hasattr(sys, '_MEIPASS'):
-        return os.path.join(sys._MEIPASS, relative_path)
-    return os.path.join(os.path.abspath("."), relative_path)
+    return get_resource_path(relative_path)  # 2026-03-31 00:00 P1整改：统一资源路径解析入口，避免依赖当前工作目录
 
 class IconManager:
     """图标管理器"""

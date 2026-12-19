@@ -25,6 +25,9 @@ class FolderTreeWidget(QTreeWidget):
         self.data_manager = data_manager
         self.clipboard_data = None  # 用于保存复制的项目数据
         self.main_window = None  # 存储主窗口引用
+        # 2026-12-18 15:28 修改：新增程序化选择抑制标记与上次已发送路径，避免选择联动递归和重复刷新
+        self._suppress_path_emit = False
+        self._last_emitted_path = None
         
         self.init_ui()
         
@@ -46,6 +49,8 @@ class FolderTreeWidget(QTreeWidget):
         
         # 连接项目点击信号
         self.itemClicked.connect(self._on_item_clicked)
+        # 2026-12-18 15:28 修改：连接当前项变化信号，支持键盘上下导航联动右侧网格
+        self.currentItemChanged.connect(self._on_current_item_changed)
         
         # 刷新显示
         self.refresh()
@@ -63,6 +68,7 @@ class FolderTreeWidget(QTreeWidget):
                 if w is not None:
                     w.deleteLater()
         # 清除所有项目
+        self._last_emitted_path = None  # 2026-12-18 15:28 修改：刷新重建后清空去重记录，确保下次选择可正常联动
         self.clear()
         # 获取所有根目录名
         root_names = [name for name, item in self.data_manager.data.items() if item["type"] == "folder"]
@@ -70,15 +76,47 @@ class FolderTreeWidget(QTreeWidget):
         for name in root_names:
             btn = QPushButton(name)
             btn.setFlat(True)
-            btn.setStyleSheet("font-weight:bold;")
+            btn.setCheckable(True)  # 2026-04-01 00:00 外观：根目录按钮增加选中态，提升一致性（不影响功能）
+            btn.setAutoExclusive(False)  # 2026-04-01 00:00 外观：允许无选中或切换选中态（不引入互斥逻辑）
+            btn.setStyleSheet("""  # 2026-04-01 00:00 外观：根目录按钮统一Win11清爽浅色主题
+                QPushButton {
+                    font-weight: 600;
+                    color: #111827;
+                    background: transparent;
+                    border: 1px solid transparent;
+                    border-radius: 8px;
+                    padding: 6px 10px;
+                }
+                QPushButton:hover {
+                    background: #f3f6fb;
+                    border-color: #d6dbe5;
+                }
+                QPushButton:checked {
+                    background: #e7f3ff;
+                    border-color: #b6d8ff;
+                }
+            """)
             btn.clicked.connect(self._create_root_shower(name))
             if bar is not None:
                 bar.addWidget(btn)
+                try:
+                    is_current = getattr(self, "_current_root", None) == name  # 2026-04-01 00:00 外观：保持按钮选中态与当前根目录一致
+                    btn.setChecked(bool(is_current))  # 2026-04-01 00:00 外观：刷新时同步选中态
+                except Exception:
+                    pass
         if bar is not None:
             bar.addStretch(1)
         
-        # 显示所有根目录的内容
-        self._show_all_roots(select_path=selected_path)
+        # 2026-12-18 13:26 修改：刷新时服从_current_root，若当前单根仍有效则保持单根显示，否则回退显示全部根目录
+        current_root = getattr(self, "_current_root", None)
+        root_item = self.data_manager.data.get(current_root) if current_root else None
+        if current_root and isinstance(root_item, dict) and root_item.get("type") == "folder":
+            self._show_root(current_root, select_path=selected_path)
+        else:
+            if current_root:
+                self._current_root = None
+            # 显示所有根目录的内容
+            self._show_all_roots(select_path=selected_path)
     
     def _show_all_roots(self, select_path=None):
         """显示所有根目录下内容"""
@@ -161,10 +199,29 @@ class FolderTreeWidget(QTreeWidget):
     
     def _on_item_clicked(self, item, column):
         """处理项目点击事件"""
-        data = item.data(0, Qt.UserRole)
-        if data:
-            path = data["path"] + [data["name"]]
-            self.path_changed.emit(path)
+        # 2026-12-18 15:28 修改：点击与键盘导航共用路径发送逻辑并去重
+        self._emit_item_path(item)
+
+    def _on_current_item_changed(self, current, previous):
+        """当前项变化时联动右侧网格（支持键盘上下导航）"""
+        # 2026-12-18 15:28 修改：新增键盘导航联动，程序化select_path期间抑制以免重复刷新/递归
+        if getattr(self, "_suppress_path_emit", False):
+            return
+        if current is None:
+            return
+        self._emit_item_path(current)
+
+    def _emit_item_path(self, item):
+        """发送项目路径变化信号（同路径去重）"""
+        # 2026-12-18 15:28 修改：统一路径发送并对同一路径去重，避免鼠标点击触发两次刷新
+        data = item.data(0, Qt.UserRole) if item is not None else None
+        if not data:
+            return
+        path = data["path"] + [data["name"]]
+        if getattr(self, "_last_emitted_path", None) == path:
+            return
+        self._last_emitted_path = path
+        self.path_changed.emit(path)
     
     def _show_context_menu(self, pos):
         """显示上下文菜单"""
@@ -214,17 +271,8 @@ class FolderTreeWidget(QTreeWidget):
         menu.addAction(copy_action)
         
         paste_action = QAction(icon_provider.get_icon("paste"), "粘贴", self)
-        def do_paste():
-            # 优先调用主窗口的粘贴逻辑（如有），否则调用自身
-            if hasattr(self, 'main_window') and hasattr(self.main_window, '_paste_selected'):
-                # 切换当前目录到目标目录
-                if hasattr(self.main_window, 'folder_tree'):
-                    path = data["path"] + [data["name"]]
-                    self.main_window.folder_tree.select_path(path)
-                self.main_window._paste_selected()
-            else:
-                self._paste_item(data)
-        paste_action.triggered.connect(do_paste)
+        # 2026-12-18 12:52 修改：树右键粘贴改调自身_paste_item(data)，修复原调用网格_paste_selected导致使用网格剪贴板/路径而粘不出或粘错目录
+        paste_action.triggered.connect(lambda: self._paste_item(data))
         menu.addAction(paste_action)
         
         menu.addSeparator()
@@ -257,7 +305,10 @@ class FolderTreeWidget(QTreeWidget):
         path = data["path"] + [data["name"]]
         
         from ui.dialogs import AddUrlDialog
-        dialog = AddUrlDialog(self.parent().parent().app.favicon_service, path, self)
+        # 2026-12-18 12:52 修改：原self.parent().parent().app必崩（父级QSplitter无app属性），改用main_window.app.favicon_service
+        app = getattr(self.main_window, 'app', None) if self.main_window is not None else None
+        favicon_service = getattr(app, 'favicon_service', None) if app is not None else None
+        dialog = AddUrlDialog(favicon_service, path, self)
         
         if dialog.exec_():
             url_data = dialog.get_data()
@@ -379,8 +430,13 @@ class FolderTreeWidget(QTreeWidget):
                 parent = parent.parent()
             
             # 选择并滚动到该项目
-            self.setCurrentItem(item)
-            self.scrollToItem(item)
+            # 2026-12-18 15:28 修改：程序化选择期间抑制currentItemChanged联动，避免重复设置网格路径
+            self._suppress_path_emit = True
+            try:
+                self.setCurrentItem(item)
+                self.scrollToItem(item)
+            finally:
+                self._suppress_path_emit = False
         else:
             logger.warning(f"路径不存在: {'/'.join(path)}")
     
@@ -432,6 +488,9 @@ class FolderTreeWidget(QTreeWidget):
     
     def dragMoveEvent(self, event):
         """处理拖放移动事件"""
+        if getattr(self, 'is_locked', False):  # 2026-12-18 13:05 修改：锁定状态下拒绝拖拽悬停，修复拖放绕过锁定
+            event.ignore()
+            return
         if event.mimeData().hasFormat("application/x-qabstractitemmodeldatalist"):
             # 内部拖放处理
             # 获取目标项目
@@ -486,6 +545,9 @@ class FolderTreeWidget(QTreeWidget):
     
     def dropEvent(self, event):
         """处理拖放事件"""
+        if getattr(self, 'is_locked', False):  # 2026-12-18 13:05 修改：锁定状态下拒绝拖放写入，修复拖放绕过锁定
+            event.ignore()
+            return
         if event.mimeData().hasFormat("application/x-qabstractitemmodeldatalist"):
             # 内部拖放处理
             # 获取源项目
@@ -533,7 +595,26 @@ class FolderTreeWidget(QTreeWidget):
             # 批量拖拽
             import json
             try:
+                # 2026-12-18 13:20 修改：批量拖放JSON做结构与字段白名单校验，并阻止文件夹拖入自身/子孙目录
                 items = json.loads(bytes(event.mimeData().data("application/x-bookmark-items")).decode("utf-8"))
+                if not isinstance(items, list) or not items:
+                    event.ignore()
+                    return
+                validated = []
+                for item in items:
+                    if not isinstance(item, dict):
+                        event.ignore()
+                        return
+                    source_path = item.get("path")
+                    source_name = item.get("name")
+                    source_type = item.get("type")
+                    if not isinstance(source_path, list) or not all(isinstance(p, str) for p in source_path):
+                        event.ignore()
+                        return
+                    if not isinstance(source_name, str) or not source_name or source_type not in ("url", "folder"):
+                        event.ignore()
+                        return
+                    validated.append({"path": list(source_path), "name": source_name, "type": source_type})
                 target_item = self.itemAt(event.pos())
                 if target_item is None:
                     target_path = []
@@ -544,32 +625,44 @@ class FolderTreeWidget(QTreeWidget):
                         return
                     target_path = target_data["path"] + [target_data["name"]]
                 all_success = True
-                for item in items:
+                moved_count = 0
+                for item in validated:
                     source_path = item["path"]
                     source_name = item["name"]
                     # 跳过同目录
                     if source_path == target_path:
                         continue
+                    if item["type"] == "folder":
+                        source_full = source_path + [source_name]
+                        if len(target_path) >= len(source_full) and all(
+                            target_path[i] == source_full[i] for i in range(len(source_full))
+                        ):
+                            all_success = False
+                            continue
                     success = self.data_manager.move_item(source_path, source_name, target_path)
-                    if not success:
+                    if success:
+                        moved_count += 1
+                    else:
                         all_success = False
-                self.data_manager.save()
+                if moved_count > 0:
+                    self.data_manager.save()
                 if all_success:
                     event.acceptProposedAction()
                 else:
-                    QMessageBox.warning(self, "部分移动失败", "部分项目移动失败，可能是名称冲突或路径无效")
+                    QMessageBox.warning(self, "部分移动失败", "部分项目移动失败，可能是名称冲突、路径无效或目标位于自身子目录")
                     event.acceptProposedAction()
             except Exception as e:
                 logger.error(f"批量拖放事件出错: {e}")
                 QMessageBox.warning(self, "拖放错误", f"批量拖放事件出错: {str(e)}")
                 event.ignore()
         elif event.mimeData().hasFormat("application/x-bookmark-item"):
-            # 从网格拖放到树
+            # 从网格拖放到树（兼容旧pipe格式）
             try:
                 mime_data = event.mimeData().data("application/x-bookmark-item").data().decode()
                 parts = mime_data.split("|")
                 
-                if len(parts) >= 3:
+                # 2026-12-18 13:20 修改：旧格式拖放增加字段类型校验
+                if len(parts) >= 3 and parts[1] and parts[2] in ("url", "folder"):
                     source_path_str = parts[0]
                     source_name = parts[1]
                     source_type = parts[2]
@@ -596,6 +689,16 @@ class FolderTreeWidget(QTreeWidget):
                         # 拖放到同一个文件夹，不做任何操作
                         event.acceptProposedAction()
                         return
+                    
+                    # 2026-12-18 13:20 修改：阻止将文件夹拖入自身或子孙目录
+                    if source_type == "folder":
+                        source_full = source_path + [source_name]
+                        if len(target_path) >= len(source_full) and all(
+                            target_path[i] == source_full[i] for i in range(len(source_full))
+                        ):
+                            QMessageBox.warning(self, "移动失败", "不能将文件夹移动到其子文件夹中")
+                            event.ignore()
+                            return
                     
                     # 移动项目
                     success = self.data_manager.move_item(source_path, source_name, target_path)
@@ -628,6 +731,7 @@ class FolderTreeWidget(QTreeWidget):
             # 如果当前有选中的项目，发送路径变化信号，传递空路径
             if self.currentItem():
                 self.setCurrentItem(None)
+                self._last_emitted_path = None  # 2026-12-18 15:28 修改：清空去重记录，便于重新选择同一项时联动
                 self.path_changed.emit([])  # 返回根目录
         
         # 调用父类的事件处理
@@ -765,7 +869,7 @@ class FolderTreeWidget(QTreeWidget):
             QMessageBox.information(self, "粘贴成功", f"已粘贴项目 {source_name} 到根目录")
         else:
             QMessageBox.warning(self, "粘贴失败", "无法粘贴项目")
-    
+        # 2026-12-18 12:38 修改：删除原906-1840行4份重复方法定义（原生效版本函数被截断缺save与提示），恢复本完整版并落盘，修复粘贴到根目录不保存问题
     def _copy_folder_recursive(self, source_path, source_name, target_path, new_name):
         """递归复制文件夹及其内容"""
         # 创建目标文件夹
@@ -816,6 +920,7 @@ class FolderTreeWidget(QTreeWidget):
     def _show_root(self, root_name, select_path=None):
         """只显示指定根目录下内容"""
         self.clear()
+        self._current_root = root_name  # 2026-04-01 00:00 外观：记录当前根目录用于刷新根栏按钮选中态（不影响功能）
         item = self.data_manager.data.get(root_name)
         if not item or item["type"] != "folder":
             return
@@ -850,7 +955,6 @@ class FolderTreeWidget(QTreeWidget):
         self.header().setSectionResizeMode(1, self.header().Fixed)
         self.setColumnWidth(1, 70)
         self.header().setDefaultAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self._current_root = root_name
         # 恢复选中状态
         if select_path:
             self.select_path(select_path)
@@ -878,939 +982,4 @@ class FolderTreeWidget(QTreeWidget):
         
         # 刷新视图
         self.refresh()
-
-    def mousePressEvent(self, event):
-        """处理鼠标按下事件，允许点击空白区域取消选择"""
-        # 获取点击位置的项目
-        item = self.itemAt(event.pos())
-        
-        # 如果点击在空白区域，清除选择
-        if item is None:
-            self.clearSelection()
-            # 发送清除选择信号
-            self.selection_cleared.emit()
-            # 如果当前有选中的项目，发送路径变化信号，传递空路径
-            if self.currentItem():
-                self.setCurrentItem(None)
-                self.path_changed.emit([])  # 返回根目录
-        
-        # 调用父类的事件处理
-        super().mousePressEvent(event)
-
-    def _add_root_folder(self):
-        """添加根文件夹"""
-        name, ok = QInputDialog.getText(self, "添加文件夹", "请输入文件夹名称:")
-        if ok and name:
-            success = self.data_manager.add_folder([], name)
-            
-            if success:
-                self.data_manager.save()
-            else:
-                QMessageBox.warning(self, "添加失败", "无法添加文件夹，可能是名称已存在")
-
-    def _copy_folder(self, data):
-        """复制文件夹"""
-        # 保存复制的项目数据
-        self.clipboard_data = {
-            "path": data["path"],
-            "name": data["name"],
-            "type": "folder"
-        }
-        QMessageBox.information(self, "复制成功", f"已复制文件夹 {data['name']} 到剪贴板")
-    
-    def _paste_item(self, target_data):
-        """将剪贴板中的项目粘贴到目标文件夹"""
-        if not self.clipboard_data:
-            return
-        
-        source_path = self.clipboard_data["path"]
-        source_name = self.clipboard_data["name"]
-        target_path = target_data["path"] + [target_data["name"]]
-        
-        # 检查是否为粘贴到自己或子文件夹中
-        if self.clipboard_data["type"] == "folder":
-            source_full_path = source_path + [source_name]
-            is_subpath = False
-            
-            if len(target_path) >= len(source_full_path):
-                is_subpath = True
-                for i in range(len(source_full_path)):
-                    if source_full_path[i] != target_path[i]:
-                        is_subpath = False
-                        break
-            
-            if is_subpath:
-                QMessageBox.warning(self, "粘贴失败", "不能将文件夹粘贴到自己或其子文件夹中")
-                return
-        
-        # 复制项目
-        source_item = self.data_manager.get_item_at_path(source_path)
-        if not source_item or source_name not in source_item:
-            QMessageBox.warning(self, "粘贴失败", "源项目不存在")
-            return
-        
-        item = source_item[source_name]
-        
-        # 检查目标是否已存在同名项目
-        target_items = self.data_manager.get_item_at_path(target_path)
-        if source_name in target_items:
-            # 如果存在同名项目，添加复制标记
-            i = 1
-            new_name = f"{source_name} - 复制"
-            while new_name in target_items:
-                i += 1
-                new_name = f"{source_name} - 复制 ({i})"
-        else:
-            new_name = source_name
-        
-        # 根据类型执行不同的复制操作
-        if item["type"] == "folder":
-            # 递归复制文件夹
-            success = self._copy_folder_recursive(source_path, source_name, target_path, new_name)
-        else:  # url
-            # 复制URL
-            success = self.data_manager.add_url(
-                target_path,
-                new_name,
-                item["url"],
-                item.get("icon", "")
-            )
-        
-        if success:
-            self.data_manager.save()
-            QMessageBox.information(self, "粘贴成功", f"已粘贴项目 {source_name} 到目标文件夹")
-        else:
-            QMessageBox.warning(self, "粘贴失败", "无法粘贴项目")
-    
-    def _paste_item_to_root(self):
-        """将剪贴板中的项目粘贴到根目录"""
-        if not self.clipboard_data:
-            return
-        
-        source_path = self.clipboard_data["path"]
-        source_name = self.clipboard_data["name"]
-        
-        # 检查是否已经在根目录
-        if not source_path:
-            QMessageBox.warning(self, "粘贴失败", "项目已经在根目录")
-            return
-        # This software was developed by Fan Huiyong, and all rights belong to Fan Huiyong himself. This software is only allowed for personal non-commercial use; it is prohibited for any organization or individual to use it for profit-making purposes without authorization.
-        # 复制项目
-        source_item = self.data_manager.get_item_at_path(source_path)
-        if not source_item or source_name not in source_item:
-            QMessageBox.warning(self, "粘贴失败", "源项目不存在")
-            return
-        
-        item = source_item[source_name]
-        
-        # 检查根目录是否已存在同名项目
-        if source_name in self.data_manager.data:
-            # 如果存在同名项目，添加复制标记
-            i = 1
-            new_name = f"{source_name} - 复制"
-            while new_name in self.data_manager.data:
-                i += 1
-                new_name = f"{source_name} - 复制 ({i})"
-        else:
-            new_name = source_name
-        
-        # 根据类型执行不同的复制操作
-        if item["type"] == "folder":
-            # 递归复制文件夹
-            success = self._copy_folder_recursive(source_path, source_name, [], new_name)
-        else:  # url
-            # 复制URL
-            success = self.data_manager.add_url(
-                [], new_name, item["url"], item.get("icon", "")
-            )
-        
-        if success:
-            self.data_manager.save()
-            QMessageBox.information(self, "粘贴成功", f"已粘贴项目 {source_name} 到根目录")
-        else:
-            QMessageBox.warning(self, "粘贴失败", "无法粘贴项目")
-    
-    def _copy_folder_recursive(self, source_path, source_name, target_path, new_name):
-        """递归复制文件夹及其内容"""
-        # 创建目标文件夹
-        success = self.data_manager.add_folder(target_path, new_name)
-        if not success:
-            return False
-        
-        # 获取源文件夹的子项目
-        source_children_path = source_path + [source_name]
-        source_children = self.data_manager.get_item_at_path(source_children_path)
-        if not source_children:
-            return True  # 空文件夹复制成功
-        
-        # 复制子项目
-        target_children_path = target_path + [new_name]
-        for child_name, child_item in source_children.items():
-            if child_item["type"] == "folder":
-                # 递归复制子文件夹
-                self._copy_folder_recursive(source_children_path, child_name, target_children_path, child_name)
-            else:  # url
-                # 复制URL
-                self.data_manager.add_url(
-                    target_children_path,
-                    child_name,
-                    child_item["url"],
-                    child_item.get("icon", "")
-                )
-        
-        return True
-
-    def set_root_bar(self, bar):
-        self.external_root_bar = bar
-        self.refresh()
-
-    def _create_root_shower(self, name):
-        """创建根目录显示器，避免lambda闭包问题
-        
-        Args:
-            name: 根目录名称
-            
-        Returns:
-            callable: 用于连接到按钮点击事件的函数
-        """
-        def shower(checked=False):
-            self._show_root(name)
-        return shower
-    
-    def _show_root(self, root_name, select_path=None):
-        """只显示指定根目录下内容"""
-        self.clear()
-        item = self.data_manager.data.get(root_name)
-        if not item or item["type"] != "folder":
-            return
-        tree_item = QTreeWidgetItem(self)
-        # 统计下一级子目录和所有下级网址卡片数量
-        children = item["children"]
-        subdir_count = sum(1 for v in children.values() if v["type"] == "folder")
-        def count_urls(d):
-            cnt = 0
-            for v in d.values():
-                if v["type"] == "url":
-                    cnt += 1
-                elif v["type"] == "folder":
-                    cnt += count_urls(v["children"])
-            return cnt
-        url_count = count_urls(children)
-        if subdir_count > 0:
-            stat_text = f"{subdir_count}类{url_count}个"
-        else:
-            stat_text = f"{url_count}个"
-        tree_item.setText(0, root_name)
-        tree_item.setText(1, stat_text)
-        tree_item.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
-        tree_item.setIcon(0, icon_provider.get_icon("folder"))
-        tree_item.setData(0, Qt.UserRole, {"path": [], "name": root_name, "item": item})
-        font = tree_item.font(0)
-        font.setPointSizeF(font.pointSizeF() * 1.3)
-        tree_item.setFont(0, font)
-        self._add_folder_items(tree_item, item["children"], [root_name], font)
-        self.setColumnCount(2)
-        self.header().setSectionResizeMode(0, self.header().ResizeToContents)
-        self.header().setSectionResizeMode(1, self.header().Fixed)
-        self.setColumnWidth(1, 70)
-        self.header().setDefaultAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self._current_root = root_name
-        # 恢复选中状态
-        if select_path:
-            self.select_path(select_path)
-
-    def set_main_window(self, main_window):
-        """设置主窗口引用"""
-        self.main_window = main_window
-        
-    def set_locked_state(self, locked):
-        """设置锁定状态
-        
-        Args:
-            locked: 是否锁定
-        """
-        self.is_locked = locked
-        logger.debug(f"文件夹树锁定状态: {locked}")
-        
-        # 更新右键菜单策略
-        if locked:
-            # 锁定状态下禁用右键菜单
-            self.setContextMenuPolicy(Qt.NoContextMenu)
-        else:
-            # 解锁状态下恢复原有右键菜单
-            self.setContextMenuPolicy(Qt.CustomContextMenu)
-        
-        # 刷新视图
-        self.refresh()
-
-    def mousePressEvent(self, event):
-        """处理鼠标按下事件，允许点击空白区域取消选择"""
-        # 获取点击位置的项目
-        item = self.itemAt(event.pos())
-        
-        # 如果点击在空白区域，清除选择
-        if item is None:
-            self.clearSelection()
-            # 发送清除选择信号
-            self.selection_cleared.emit()
-            # 如果当前有选中的项目，发送路径变化信号，传递空路径
-            if self.currentItem():
-                self.setCurrentItem(None)
-                self.path_changed.emit([])  # 返回根目录
-        
-        # 调用父类的事件处理
-        super().mousePressEvent(event)
-
-    def _add_root_folder(self):
-        """添加根文件夹"""
-        name, ok = QInputDialog.getText(self, "添加文件夹", "请输入文件夹名称:")
-        if ok and name:
-            success = self.data_manager.add_folder([], name)
-            
-            if success:
-                self.data_manager.save()
-            else:
-                QMessageBox.warning(self, "添加失败", "无法添加文件夹，可能是名称已存在")
-
-    def _copy_folder(self, data):
-        """复制文件夹"""
-        # 保存复制的项目数据
-        self.clipboard_data = {
-            "path": data["path"],
-            "name": data["name"],
-            "type": "folder"
-        }
-        QMessageBox.information(self, "复制成功", f"已复制文件夹 {data['name']} 到剪贴板")
-    
-    def _paste_item(self, target_data):
-        """将剪贴板中的项目粘贴到目标文件夹"""
-        if not self.clipboard_data:
-            return
-        
-        source_path = self.clipboard_data["path"]
-        source_name = self.clipboard_data["name"]
-        target_path = target_data["path"] + [target_data["name"]]
-        
-        # 检查是否为粘贴到自己或子文件夹中
-        if self.clipboard_data["type"] == "folder":
-            source_full_path = source_path + [source_name]
-            is_subpath = False
-            
-            if len(target_path) >= len(source_full_path):
-                is_subpath = True
-                for i in range(len(source_full_path)):
-                    if source_full_path[i] != target_path[i]:
-                        is_subpath = False
-                        break
-            
-            if is_subpath:
-                QMessageBox.warning(self, "粘贴失败", "不能将文件夹粘贴到自己或其子文件夹中")
-                return
-        
-        # 复制项目
-        source_item = self.data_manager.get_item_at_path(source_path)
-        if not source_item or source_name not in source_item:
-            QMessageBox.warning(self, "粘贴失败", "源项目不存在")
-            return
-        
-        item = source_item[source_name]
-        
-        # 检查目标是否已存在同名项目
-        target_items = self.data_manager.get_item_at_path(target_path)
-        if source_name in target_items:
-            # 如果存在同名项目，添加复制标记
-            i = 1
-            new_name = f"{source_name} - 复制"
-            while new_name in target_items:
-                i += 1
-                new_name = f"{source_name} - 复制 ({i})"
-        else:
-            new_name = source_name
-        
-        # 根据类型执行不同的复制操作
-        if item["type"] == "folder":
-            # 递归复制文件夹
-            success = self._copy_folder_recursive(source_path, source_name, target_path, new_name)
-        else:  # url
-            # 复制URL
-            success = self.data_manager.add_url(
-                target_path,
-                new_name,
-                item["url"],
-                item.get("icon", "")
-            )
-        
-        if success:
-            self.data_manager.save()
-            QMessageBox.information(self, "粘贴成功", f"已粘贴项目 {source_name} 到目标文件夹")
-        else:
-            QMessageBox.warning(self, "粘贴失败", "无法粘贴项目")
-    
-    def _paste_item_to_root(self):
-        """将剪贴板中的项目粘贴到根目录"""
-        if not self.clipboard_data:
-            return
-        
-        source_path = self.clipboard_data["path"]
-        source_name = self.clipboard_data["name"]
-        
-        # 检查是否已经在根目录
-        if not source_path:
-            QMessageBox.warning(self, "粘贴失败", "项目已经在根目录")
-            return
-        
-        # 复制项目
-        source_item = self.data_manager.get_item_at_path(source_path)
-        if not source_item or source_name not in source_item:
-            QMessageBox.warning(self, "粘贴失败", "源项目不存在")
-            return
-        
-        item = source_item[source_name]
-        
-        # 检查根目录是否已存在同名项目
-        if source_name in self.data_manager.data:
-            # 如果存在同名项目，添加复制标记
-            i = 1
-            new_name = f"{source_name} - 复制"
-            while new_name in self.data_manager.data:
-                i += 1
-                new_name = f"{source_name} - 复制 ({i})"
-        else:
-            new_name = source_name
-        
-        # 根据类型执行不同的复制操作
-        if item["type"] == "folder":
-            # 递归复制文件夹
-            success = self._copy_folder_recursive(source_path, source_name, [], new_name)
-        else:  # url
-            # 复制URL
-            success = self.data_manager.add_url(
-                [], new_name, item["url"], item.get("icon", "")
-            )
-        
-        if success:
-            self.data_manager.save()
-            QMessageBox.information(self, "粘贴成功", f"已粘贴项目 {source_name} 到根目录")
-        else:
-            QMessageBox.warning(self, "粘贴失败", "无法粘贴项目")
-    
-    def _copy_folder_recursive(self, source_path, source_name, target_path, new_name):
-        """递归复制文件夹及其内容"""
-        # 创建目标文件夹
-        success = self.data_manager.add_folder(target_path, new_name)
-        if not success:
-            return False
-        
-        # 获取源文件夹的子项目
-        source_children_path = source_path + [source_name]
-        source_children = self.data_manager.get_item_at_path(source_children_path)
-        if not source_children:
-            return True  # 空文件夹复制成功
-        
-        # 复制子项目
-        target_children_path = target_path + [new_name]
-        for child_name, child_item in source_children.items():
-            if child_item["type"] == "folder":
-                # 递归复制子文件夹
-                self._copy_folder_recursive(source_children_path, child_name, target_children_path, child_name)
-            else:  # url
-                # 复制URL
-                self.data_manager.add_url(
-                    target_children_path,
-                    child_name,
-                    child_item["url"],
-                    child_item.get("icon", "")
-                )
-        
-        return True
-
-    def set_root_bar(self, bar):
-        self.external_root_bar = bar
-        self.refresh()
-
-    def _create_root_shower(self, name):
-        """创建根目录显示器，避免lambda闭包问题
-        
-        Args:
-            name: 根目录名称
-            
-        Returns:
-            callable: 用于连接到按钮点击事件的函数
-        """
-        def shower(checked=False):
-            self._show_root(name)
-        return shower
-    
-    def _show_root(self, root_name, select_path=None):
-        """只显示指定根目录下内容"""
-        self.clear()
-        item = self.data_manager.data.get(root_name)
-        if not item or item["type"] != "folder":
-            return
-        tree_item = QTreeWidgetItem(self)
-        # 统计下一级子目录和所有下级网址卡片数量
-        children = item["children"]
-        subdir_count = sum(1 for v in children.values() if v["type"] == "folder")
-        def count_urls(d):
-            cnt = 0
-            for v in d.values():
-                if v["type"] == "url":
-                    cnt += 1
-                elif v["type"] == "folder":
-                    cnt += count_urls(v["children"])
-            return cnt
-        url_count = count_urls(children)
-        if subdir_count > 0:
-            stat_text = f"{subdir_count}类{url_count}个"
-        else:
-            stat_text = f"{url_count}个"
-        tree_item.setText(0, root_name)
-        tree_item.setText(1, stat_text)
-        tree_item.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
-        tree_item.setIcon(0, icon_provider.get_icon("folder"))
-        tree_item.setData(0, Qt.UserRole, {"path": [], "name": root_name, "item": item})
-        font = tree_item.font(0)
-        font.setPointSizeF(font.pointSizeF() * 1.3)
-        tree_item.setFont(0, font)
-        self._add_folder_items(tree_item, item["children"], [root_name], font)
-        self.setColumnCount(2)
-        self.header().setSectionResizeMode(0, self.header().ResizeToContents)
-        self.header().setSectionResizeMode(1, self.header().Fixed)
-        self.setColumnWidth(1, 70)
-        self.header().setDefaultAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self._current_root = root_name
-        # 恢复选中状态
-        if select_path:
-            self.select_path(select_path)
-
-    def set_main_window(self, main_window):
-        """设置主窗口引用"""
-        self.main_window = main_window
-        
-    def set_locked_state(self, locked):
-        """设置锁定状态
-        
-        Args:
-            locked: 是否锁定
-        """
-        self.is_locked = locked
-        logger.debug(f"文件夹树锁定状态: {locked}")
-        
-        # 更新右键菜单策略
-        if locked:
-            # 锁定状态下禁用右键菜单
-            self.setContextMenuPolicy(Qt.NoContextMenu)
-        else:
-            # 解锁状态下恢复原有右键菜单
-            self.setContextMenuPolicy(Qt.CustomContextMenu)
-        
-        # 刷新视图
-        self.refresh()
-
-    def mousePressEvent(self, event):
-        """处理鼠标按下事件，允许点击空白区域取消选择"""
-        # 获取点击位置的项目
-        item = self.itemAt(event.pos())
-        
-        # 如果点击在空白区域，清除选择
-        if item is None:
-            self.clearSelection()
-            # 发送清除选择信号
-            self.selection_cleared.emit()
-            # 如果当前有选中的项目，发送路径变化信号，传递空路径
-            if self.currentItem():
-                self.setCurrentItem(None)
-                self.path_changed.emit([])  # 返回根目录
-        
-        # 调用父类的事件处理
-        super().mousePressEvent(event)
-
-    def _add_root_folder(self):
-        """添加根文件夹"""
-        name, ok = QInputDialog.getText(self, "添加文件夹", "请输入文件夹名称:")
-        if ok and name:
-            success = self.data_manager.add_folder([], name)
-            
-            if success:
-                self.data_manager.save()
-            else:
-                QMessageBox.warning(self, "添加失败", "无法添加文件夹，可能是名称已存在")
-
-    def _copy_folder(self, data):
-        """复制文件夹"""
-        # 保存复制的项目数据
-        self.clipboard_data = {
-            "path": data["path"],
-            "name": data["name"],
-            "type": "folder"
-        }
-        QMessageBox.information(self, "复制成功", f"已复制文件夹 {data['name']} 到剪贴板")
-    
-    def _paste_item(self, target_data):
-        """将剪贴板中的项目粘贴到目标文件夹"""
-        if not self.clipboard_data:
-            return
-        
-        source_path = self.clipboard_data["path"]
-        source_name = self.clipboard_data["name"]
-        target_path = target_data["path"] + [target_data["name"]]
-        
-        # 检查是否为粘贴到自己或子文件夹中
-        if self.clipboard_data["type"] == "folder":
-            source_full_path = source_path + [source_name]
-            is_subpath = False
-            
-            if len(target_path) >= len(source_full_path):
-                is_subpath = True
-                for i in range(len(source_full_path)):
-                    if source_full_path[i] != target_path[i]:
-                        is_subpath = False
-                        break
-            
-            if is_subpath:
-                QMessageBox.warning(self, "粘贴失败", "不能将文件夹粘贴到自己或其子文件夹中")
-                return
-        
-        # 复制项目
-        source_item = self.data_manager.get_item_at_path(source_path)
-        if not source_item or source_name not in source_item:
-            QMessageBox.warning(self, "粘贴失败", "源项目不存在")
-            return
-        
-        item = source_item[source_name]
-        
-        # 检查目标是否已存在同名项目
-        target_items = self.data_manager.get_item_at_path(target_path)
-        if source_name in target_items:
-            # 如果存在同名项目，添加复制标记
-            i = 1
-            new_name = f"{source_name} - 复制"
-            while new_name in target_items:
-                i += 1
-                new_name = f"{source_name} - 复制 ({i})"
-        else:
-            new_name = source_name
-        
-        # 根据类型执行不同的复制操作
-        if item["type"] == "folder":
-            # 递归复制文件夹
-            success = self._copy_folder_recursive(source_path, source_name, target_path, new_name)
-        else:  # url
-            # 复制URL
-            success = self.data_manager.add_url(
-                target_path,
-                new_name,
-                item["url"],
-                item.get("icon", "")
-            )
-        
-        if success:
-            self.data_manager.save()
-            QMessageBox.information(self, "粘贴成功", f"已粘贴项目 {source_name} 到目标文件夹")
-        else:
-            QMessageBox.warning(self, "粘贴失败", "无法粘贴项目")
-    
-    def _paste_item_to_root(self):
-        """将剪贴板中的项目粘贴到根目录"""
-        if not self.clipboard_data:
-            return
-        
-        source_path = self.clipboard_data["path"]
-        source_name = self.clipboard_data["name"]
-        
-        # 检查是否已经在根目录
-        if not source_path:
-            QMessageBox.warning(self, "粘贴失败", "项目已经在根目录")
-            return
-        
-        # 复制项目
-        source_item = self.data_manager.get_item_at_path(source_path)
-        if not source_item or source_name not in source_item:
-            QMessageBox.warning(self, "粘贴失败", "源项目不存在")
-            return
-        
-        item = source_item[source_name]
-        
-        # 检查根目录是否已存在同名项目
-        if source_name in self.data_manager.data:
-            # 如果存在同名项目，添加复制标记
-            i = 1
-            new_name = f"{source_name} - 复制"
-            while new_name in self.data_manager.data:
-                i += 1
-                new_name = f"{source_name} - 复制 ({i})"
-        else:
-            new_name = source_name
-        
-        # 根据类型执行不同的复制操作
-        if item["type"] == "folder":
-            # 递归复制文件夹
-            success = self._copy_folder_recursive(source_path, source_name, [], new_name)
-        else:  # url
-            # 复制URL
-            success = self.data_manager.add_url(
-                [], new_name, item["url"], item.get("icon", "")
-            )
-        
-        if success:
-            self.data_manager.save()
-            QMessageBox.information(self, "粘贴成功", f"已粘贴项目 {source_name} 到根目录")
-        else:
-            QMessageBox.warning(self, "粘贴失败", "无法粘贴项目")
-    
-    def _copy_folder_recursive(self, source_path, source_name, target_path, new_name):
-        """递归复制文件夹及其内容"""
-        # 创建目标文件夹
-        success = self.data_manager.add_folder(target_path, new_name)
-        if not success:
-            return False
-        
-        # 获取源文件夹的子项目
-        source_children_path = source_path + [source_name]
-        source_children = self.data_manager.get_item_at_path(source_children_path)
-        if not source_children:
-            return True  # 空文件夹复制成功
-        
-        # 复制子项目
-        target_children_path = target_path + [new_name]
-        for child_name, child_item in source_children.items():
-            if child_item["type"] == "folder":
-                # 递归复制子文件夹
-                self._copy_folder_recursive(source_children_path, child_name, target_children_path, child_name)
-            else:  # url
-                # 复制URL
-                self.data_manager.add_url(
-                    target_children_path,
-                    child_name,
-                    child_item["url"],
-                    child_item.get("icon", "")
-                )
-        
-        return True
-
-    def set_root_bar(self, bar):
-        self.external_root_bar = bar
-        self.refresh()
-
-    def _create_root_shower(self, name):
-        """创建根目录显示器，避免lambda闭包问题
-        
-        Args:
-            name: 根目录名称
-            
-        Returns:
-            callable: 用于连接到按钮点击事件的函数
-        """
-        def shower(checked=False):
-            self._show_root(name)
-        return shower
-    
-    def _show_root(self, root_name, select_path=None):
-        """只显示指定根目录下内容"""
-        self.clear()
-        item = self.data_manager.data.get(root_name)
-        if not item or item["type"] != "folder":
-            return
-        tree_item = QTreeWidgetItem(self)
-        # 统计下一级子目录和所有下级网址卡片数量
-        children = item["children"]
-        subdir_count = sum(1 for v in children.values() if v["type"] == "folder")
-        def count_urls(d):
-            cnt = 0
-            for v in d.values():
-                if v["type"] == "url":
-                    cnt += 1
-                elif v["type"] == "folder":
-                    cnt += count_urls(v["children"])
-            return cnt
-        url_count = count_urls(children)
-        if subdir_count > 0:
-            stat_text = f"{subdir_count}类{url_count}个"
-        else:
-            stat_text = f"{url_count}个"
-        tree_item.setText(0, root_name)
-        tree_item.setText(1, stat_text)
-        tree_item.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
-        tree_item.setIcon(0, icon_provider.get_icon("folder"))
-        tree_item.setData(0, Qt.UserRole, {"path": [], "name": root_name, "item": item})
-        font = tree_item.font(0)
-        font.setPointSizeF(font.pointSizeF() * 1.3)
-        tree_item.setFont(0, font)
-        self._add_folder_items(tree_item, item["children"], [root_name], font)
-        self.setColumnCount(2)
-        self.header().setSectionResizeMode(0, self.header().ResizeToContents)
-        self.header().setSectionResizeMode(1, self.header().Fixed)
-        self.setColumnWidth(1, 70)
-        self.header().setDefaultAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self._current_root = root_name
-        # 恢复选中状态
-        if select_path:
-            self.select_path(select_path)
-
-    def set_main_window(self, main_window):
-        """设置主窗口引用"""
-        self.main_window = main_window
-        
-    def set_locked_state(self, locked):
-        """设置锁定状态
-        
-        Args:
-            locked: 是否锁定
-        """
-        self.is_locked = locked
-        logger.debug(f"文件夹树锁定状态: {locked}")
-        
-        # 更新右键菜单策略
-        if locked:
-            # 锁定状态下禁用右键菜单
-            self.setContextMenuPolicy(Qt.NoContextMenu)
-        else:
-            # 解锁状态下恢复原有右键菜单
-            self.setContextMenuPolicy(Qt.CustomContextMenu)
-        
-        # 刷新视图
-        self.refresh()
-
-    def mousePressEvent(self, event):
-        """处理鼠标按下事件，允许点击空白区域取消选择"""
-        # 获取点击位置的项目
-        item = self.itemAt(event.pos())
-        
-        # 如果点击在空白区域，清除选择
-        if item is None:
-            self.clearSelection()
-            # 发送清除选择信号
-            self.selection_cleared.emit()
-            # 如果当前有选中的项目，发送路径变化信号，传递空路径
-            if self.currentItem():
-                self.setCurrentItem(None)
-                self.path_changed.emit([])  # 返回根目录
-        
-        # 调用父类的事件处理
-        super().mousePressEvent(event)
-
-    def _add_root_folder(self):
-        """添加根文件夹"""
-        name, ok = QInputDialog.getText(self, "添加文件夹", "请输入文件夹名称:")
-        if ok and name:
-            success = self.data_manager.add_folder([], name)
-            
-            if success:
-                self.data_manager.save()
-            else:
-                QMessageBox.warning(self, "添加失败", "无法添加文件夹，可能是名称已存在")
-
-    def _copy_folder(self, data):
-        """复制文件夹"""
-        # 保存复制的项目数据
-        self.clipboard_data = {
-            "path": data["path"],
-            "name": data["name"],
-            "type": "folder"
-        }
-        QMessageBox.information(self, "复制成功", f"已复制文件夹 {data['name']} 到剪贴板")
-    
-    def _paste_item(self, target_data):
-        """将剪贴板中的项目粘贴到目标文件夹"""
-        if not self.clipboard_data:
-            return
-        
-        source_path = self.clipboard_data["path"]
-        source_name = self.clipboard_data["name"]
-        target_path = target_data["path"] + [target_data["name"]]
-        
-        # 检查是否为粘贴到自己或子文件夹中
-        if self.clipboard_data["type"] == "folder":
-            source_full_path = source_path + [source_name]
-            is_subpath = False
-            
-            if len(target_path) >= len(source_full_path):
-                is_subpath = True
-                for i in range(len(source_full_path)):
-                    if source_full_path[i] != target_path[i]:
-                        is_subpath = False
-                        break
-            
-            if is_subpath:
-                QMessageBox.warning(self, "粘贴失败", "不能将文件夹粘贴到自己或其子文件夹中")
-                return
-        
-        # 复制项目
-        source_item = self.data_manager.get_item_at_path(source_path)
-        if not source_item or source_name not in source_item:
-            QMessageBox.warning(self, "粘贴失败", "源项目不存在")
-            return
-        
-        item = source_item[source_name]
-        
-        # 检查目标是否已存在同名项目
-        target_items = self.data_manager.get_item_at_path(target_path)
-        if source_name in target_items:
-            # 如果存在同名项目，添加复制标记
-            i = 1
-            new_name = f"{source_name} - 复制"
-            while new_name in target_items:
-                i += 1
-                new_name = f"{source_name} - 复制 ({i})"
-        else:
-            new_name = source_name
-        
-        # 根据类型执行不同的复制操作
-        if item["type"] == "folder":
-            # 递归复制文件夹
-            success = self._copy_folder_recursive(source_path, source_name, target_path, new_name)
-        else:  # url
-            # 复制URL
-            success = self.data_manager.add_url(
-                target_path,
-                new_name,
-                item["url"],
-                item.get("icon", "")
-            )
-        
-        if success:
-            self.data_manager.save()
-            QMessageBox.information(self, "粘贴成功", f"已粘贴项目 {source_name} 到目标文件夹")
-        else:
-            QMessageBox.warning(self, "粘贴失败", "无法粘贴项目")
-    
-    def _paste_item_to_root(self):
-        """将剪贴板中的项目粘贴到根目录"""
-        if not self.clipboard_data:
-            return
-        
-        source_path = self.clipboard_data["path"]
-        source_name = self.clipboard_data["name"]
-        
-        # 检查是否已经在根目录
-        if not source_path:
-            QMessageBox.warning(self, "粘贴失败", "项目已经在根目录")
-            return
-        
-        # 复制项目
-        source_item = self.data_manager.get_item_at_path(source_path)
-        if not source_item or source_name not in source_item:
-            QMessageBox.warning(self, "粘贴失败", "源项目不存在")
-            return
-        
-        item = source_item[source_name]
-        
-        # 检查根目录是否已存在同名项目
-        if source_name in self.data_manager.data:
-            # 如果存在同名项目，添加复制标记
-            i = 1
-            new_name = f"{source_name} - 复制"
-            while new_name in self.data_manager.data:
-                i += 1
-                new_name = f"{source_name} - 复制 ({i})"
-        else:
-            new_name = source_name
-        
-        # 根据类型执行不同的复制操作
-        if item["type"] == "folder":
-            # 递归复制文件夹
-            success = self._copy_folder_recursive(source_path, source_name, [], new_name)
-        else:  # url
-            # 复制URL
-            success = self.data_manager.add_url(
-                [], new_name, item["url"], item["icon"])
+        # 2026-12-18 12:38 修改：同批重复的11个方法（mousePressEvent/_add_root_folder/_copy_folder/_paste_item/_paste_item_to_root/_copy_folder_recursive/set_root_bar/_create_root_shower/_show_root/set_main_window/set_locked_state）已去重为各保留1份

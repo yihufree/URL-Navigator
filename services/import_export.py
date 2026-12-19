@@ -6,6 +6,8 @@ import logging
 import traceback
 import re
 import json
+import html as html_lib  # 2026-12-18 13:35 修改：导入html解析增加HTML实体还原支持
+import tempfile  # 2026-12-18 13:35 修改：导出改为临时文件+原子替换，需tempfile
 from bs4 import BeautifulSoup
 from urllib.parse import urlparse
 from PyQt5.QtCore import QObject, pyqtSignal
@@ -19,9 +21,98 @@ class ImportExportService(QObject):
     import_progress = pyqtSignal(int, str)
     export_progress = pyqtSignal(int, str)
     
+    # 2026-12-18 13:35 修改：导入解析安全上限常量（最大嵌套深度、最大节点数、JSON文件大小上限）
+    MAX_IMPORT_DEPTH = 50
+    MAX_IMPORT_NODES = 50000
+    MAX_JSON_FILE_MB = 50
+    
     def __init__(self, data_manager):
         super().__init__()
         self.data_manager = data_manager
+    
+    # 2026-12-18 13:35 修改：新增导入数据递归清洗方法（字段白名单、协议过滤、深度/节点数限制）
+    def _sanitize_imported_items(self, raw_items, depth=0, counter=None):
+        """递归清洗导入的书签dict，返回只含合法folder/url节点的字典"""
+        if counter is None:
+            counter = [0]
+        if depth > self.MAX_IMPORT_DEPTH or not isinstance(raw_items, dict):
+            if depth > self.MAX_IMPORT_DEPTH:
+                logger.warning(f"导入数据嵌套深度超过上限 {self.MAX_IMPORT_DEPTH}，已截断")
+            return {}
+        cleaned = {}
+        for name, item in raw_items.items():
+            if counter[0] >= self.MAX_IMPORT_NODES:
+                logger.warning(f"导入节点数超过上限 {self.MAX_IMPORT_NODES}，已截断")
+                break
+            if not isinstance(name, str) or not name.strip() or not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            clean_name = name.strip()
+            if item_type == "folder":
+                children = self._sanitize_imported_items(item.get("children", {}), depth + 1, counter)
+                counter[0] += 1
+                cleaned[clean_name] = {"type": "folder", "children": children}
+            elif item_type == "url":
+                url = item.get("url")
+                if not isinstance(url, str) or not url.strip() or self._is_unsafe_bookmark_url(url):
+                    continue
+                url = url.strip()
+                item_name = item.get("name")
+                if not isinstance(item_name, str) or not item_name.strip():
+                    item_name = url
+                icon = item.get("icon", "")
+                if not isinstance(icon, str):
+                    icon = ""
+                counter[0] += 1
+                cleaned[clean_name] = {
+                    "type": "url",
+                    "url": url,
+                    "name": item_name.strip(),
+                    "icon": icon
+                }
+        return cleaned
+    
+    # 2026-12-18 13:35 修改：新增正则链接提取辅助方法，兼容单双引号/无引号及HTML实体还原
+    def _extract_links_with_regex(self, html_content):
+        """从HTML字符串中提取 (url, text) 列表，自动还原HTML实体"""
+        links = []
+        pattern = re.compile(
+            r'<A\b[^>]*?\bHREF\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))[^>]*>(.*?)</A\s*>',
+            re.IGNORECASE | re.DOTALL
+        )
+        for m in pattern.finditer(html_content or ""):
+            url = m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else m.group(3))
+            raw_text = m.group(4) or ""
+            text = re.sub(r'<[^>]+>', '', raw_text)
+            links.append((html_lib.unescape(url or "").strip(), html_lib.unescape(text).strip()))
+        return links
+    
+    # 2026-12-18 13:35 修改：新增统一安全HTML清洗方法，供HTML主解析与兜底解析复用
+    def _build_clean_soup(self, html_content):
+        """统一使用BeautifulSoup解析+手动安全清洗。
+        2026-12-18 13:50 修改：实测lxml Cleaner会截断畸形/未闭合DT的Netscape书签DL（10000条仅剩252条），
+        因此改用BeautifulSoup的html.parser完整解析后再执行_manual_clean_html，保证不丢条目。"""
+        soup = BeautifulSoup(html_content, 'html.parser')
+        return self._manual_clean_html(soup)
+    
+    # 2026-12-18 13:35 修改：新增导出原子写文件方法，避免写入中断产生损坏文件
+    def _atomic_write_file(self, file_path, write_callback):
+        """同目录临时文件写入后os.replace原子替换目标文件"""
+        dir_name = os.path.dirname(os.path.abspath(file_path)) or "."
+        fd, tmp_path = tempfile.mkstemp(prefix=".tmp_urlnav_export_", dir=dir_name)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                write_callback(f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, file_path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
     
     def import_json(self, file_path):
         """
@@ -42,11 +133,18 @@ class ImportExportService(QObject):
                 
             self.import_progress.emit(0, "正在读取JSON文件...")
             
+            # 2026-12-18 13:35 修改：JSON导入增加文件大小上限，避免超大文件占用内存
+            file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
+            if file_size_mb > self.MAX_JSON_FILE_MB:
+                logger.error(f"JSON文件太大: {file_size_mb:.2f} MB，超过 {self.MAX_JSON_FILE_MB} MB 限制")
+                self.import_progress.emit(100, f"导入失败: 文件太大 ({file_size_mb:.2f} MB)")
+                return 0
+            
             # 读取JSON文件
             with open(file_path, 'r', encoding='utf-8') as f:
                 try:
                     imported_data = json.load(f)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, UnicodeDecodeError):
                     logger.error("文件不是有效的JSON格式")
                     self.import_progress.emit(100, "导入失败: 文件不是有效的JSON格式")
                     return 0
@@ -58,17 +156,15 @@ class ImportExportService(QObject):
                 self.import_progress.emit(100, "导入失败: JSON数据结构不正确")
                 return 0
             
-            # 检查数据是否有效
-            valid_structure = False
-            for item in imported_data.values():
-                if isinstance(item, dict) and item.get("type") in ["folder", "url"]:
-                    valid_structure = True
-                    break
-            
-            if not valid_structure:
-                logger.error("JSON数据结构不符合书签格式")
+            # 2026-12-18 13:35 修改：递归预校验/清洗JSON导入数据（字段白名单、协议过滤、深度与节点数限制）
+            cleaned_data = self._sanitize_imported_items(imported_data)
+            if not cleaned_data:
+                logger.error("JSON数据结构不符合书签格式或没有有效书签")
                 self.import_progress.emit(100, "导入失败: JSON数据结构不符合书签格式")
                 return 0
+            
+            # 先计算导入项目数量，再写入数据并刷新
+            count = self._count_items(cleaned_data)
             
             # 导入到数据结构
             self.import_progress.emit(50, "正在导入数据...")
@@ -84,14 +180,11 @@ class ImportExportService(QObject):
             # 添加到数据管理器
             self.data_manager.data[folder_name] = {
                 "type": "folder",
-                "children": imported_data
+                "children": cleaned_data
             }
             
             # 保存并刷新
             self.data_manager.data_changed.emit()
-            
-            # 计算导入项目数量
-            count = self._count_items(imported_data)
             
             self.import_progress.emit(100, f"导入完成，共导入 {count} 个项目")
             logger.info(f"从 {file_path} 导入了 {count} 个书签")
@@ -123,7 +216,7 @@ class ImportExportService(QObject):
             logger.info(f"导入文件路径: {file_path}")
             
             # 文件大小限制检查
-            MAX_FILE_SIZE_MB = 3  # 3MB
+            MAX_FILE_SIZE_MB = 5  # 5MB
             if file_size_mb > MAX_FILE_SIZE_MB:
                 logger.error(f"文件太大: {file_size_mb:.2f} MB，超过 {MAX_FILE_SIZE_MB} MB 限制")
                 self.import_progress.emit(100, f"导入失败: 文件太大 ({file_size_mb:.2f} MB)，超过 {MAX_FILE_SIZE_MB} MB 限制")
@@ -151,7 +244,7 @@ class ImportExportService(QObject):
                 logger.error("无法读取文件内容")
                 self.import_progress.emit(100, "导入失败: 无法读取文件内容")
                 return 0
-            logger.info(f"文件内容前500字符: {html_content[:500]}")
+            logger.debug(f"文件内容长度: {len(html_content)} 字符")  # 2026-12-18 13:35 修改：导入日志脱敏，不再输出HTML片段
             
             # HTML安全验证
             self.import_progress.emit(5, "正在验证HTML结构...")
@@ -169,57 +262,24 @@ class ImportExportService(QObject):
                 
             self.import_progress.emit(10, "正在解析HTML...")
             
-            # 使用更安全的HTML解析方式
-            try:
-                from lxml.html.clean import Cleaner
-                from lxml import etree
-                
-                # 创建一个安全的HTML清洗器
-                cleaner = Cleaner(
-                    scripts=True,        # 移除script标签
-                    javascript=True,     # 移除内联JavaScript
-                    style=True,          # 移除style标签
-                    inline_style=True,   # 移除内联样式
-                    forms=True,          # 移除表单
-                    frames=True,         # 移除框架
-                    embedded=True,       # 移除嵌入式标签
-                    meta=True,           # 移除meta标签
-                    links=False,         # 保留链接
-                    remove_tags=['object', 'embed']  # 移除其他危险标签
-                )
-                
-                # 清理HTML
-                try:
-                    clean_html = cleaner.clean_html(html_content)
-                    soup = BeautifulSoup(clean_html, 'html.parser')
-                except Exception as e:
-                    # 如果lxml清理失败，回退到传统方式
-                    logger.warning(f"高级HTML清理失败，使用传统方式: {str(e)}")
-                    soup = BeautifulSoup(html_content, 'html.parser')
-                    soup = self._manual_clean_html(soup)
-            except ImportError:
-                # 如果没有lxml库，使用传统方式
-                logger.warning("未找到lxml库，使用传统HTML解析")
-                soup = BeautifulSoup(html_content, 'html.parser')
-                # 手动清理危险内容
-                soup = self._manual_clean_html(soup)
-            except Exception as e:
-                # 捕获任何其他异常，确保程序不会崩溃
-                logger.warning(f"使用lxml发生错误: {str(e)}，回退到传统方式")
-                soup = BeautifulSoup(html_content, 'html.parser')
-                soup = self._manual_clean_html(soup)
+            # 2026-12-18 13:35 修改：抽离统一安全清洗方法_build_clean_soup，HTML主解析/兜底解析复用
+            soup = self._build_clean_soup(html_content)
             
             dl = soup.find('dl')
-            logger.info(f"soup.find('dl') 结果: {dl}")
+            logger.info(f"soup.find('dl') 结果是否找到: {dl is not None}")  # 2026-12-18 13:35 修改：日志脱敏，不输出整棵DL树
             if not dl:
                 logger.error("未找到<DL>结构，尝试正则兜底...")
-                # 兜底：用正则提取所有链接
-                links = re.findall(r'<A[^>]*HREF="([^"]*)"[^>]*>(.*?)</A>', html_content, re.IGNORECASE)
+                # 2026-12-18 13:35 修改：兜底解析改用支持单双引号与HTML实体还原的正则提取
+                links = self._extract_links_with_regex(html_content)
                 logger.info(f"正则兜底提取到 {len(links)} 个链接")
                 if links:
                     imported_data = {"未分类导入链接": {"type": "folder", "children": {}}}
                     container = imported_data["未分类导入链接"]["children"]
+                    accepted = 0
                     for url, name in links:
+                        if self._is_unsafe_bookmark_url(url) or accepted >= self.MAX_IMPORT_NODES:
+                            continue
+                        accepted += 1
                         url_item = {
                             "type": "url",
                             "url": url,
@@ -244,99 +304,89 @@ class ImportExportService(QObject):
                         "children": imported_data
                     }
                     self.data_manager.data_changed.emit()
-                    count = len(links)
-                    self.import_progress.emit(100, f"导入完成，共导入 {count} 个链接")
-                    return count
+                    self.import_progress.emit(100, f"导入完成，共导入 {accepted} 个链接")
+                    return accepted
                 self.import_progress.emit(100, "导入失败: 未找到书签结构")
                 return 0
-            # 步骤1：平铺收集所有文件夹和链接
-            flat_folders = []  # (folder_name, dt)
-            flat_links = []    # (name, url, a, dt)
-            def collect_all_items(dl):
-                items = dl.find_all('dt')
-                for dt in items:
-                    h3 = dt.find('h3')
-                    if h3:
-                        folder_name = h3.text.strip() or "未命名文件夹"
-                        flat_folders.append((folder_name, dt))
-                    a = dt.find('a')
-                    if a and a.get('href'):
-                        url = a['href']
-                        name = a.text.strip() or url
-                        flat_links.append((name, url, a, dt))
-                    # 递归子DL
-                    sub_dl = dt.find('dl')
-                    if sub_dl:
-                        collect_all_items(sub_dl)
-            collect_all_items(dl)
-            logger.info(f"平铺收集到文件夹数: {len(flat_folders)}，链接数: {len(flat_links)}")
-            # 步骤2：初步平铺导入所有文件夹（用dt做key）
-            imported_data = {}  # dt: folder dict
-            folder_map = {}     # dt: container dict
-            dt_to_name = {}     # dt: folder_name
-            for folder_name, dt in flat_folders:
-                folder = {"type": "folder", "children": {}}
-                imported_data[dt] = folder
-                folder_map[dt] = folder["children"]
-                dt_to_name[dt] = folder_name
-            # 步骤3：将链接放入其最近的父文件夹
-            for name, url, a, dt in flat_links:
-                parent = dt.parent
-                found = False
-                while parent:
-                    if parent in folder_map:
-                        container = folder_map[parent]
-                        found = True
-                        break
-                    parent = getattr(parent, 'parent', None)
-                if not found:
-                    # 没有父文件夹，放到所有根文件夹外层
-                    continue
-                icon = a.get('icon', '')
-                url_item = {
-                    "type": "url",
-                    "url": url,
-                    "name": name,
-                    "icon": icon
-                }
-                final_name = name
-                counter = 1
-                while final_name in container:
-                    final_name = f"{name} ({counter})"
-                    counter += 1
-                container[final_name] = url_item
-            # 步骤4：重建文件夹层级
-            root_folders = set(imported_data.keys())
-            for dt, folder in list(imported_data.items()):
-                parent = dt.parent
-                found = False
-                while parent:
-                    if parent in folder_map:
-                        parent_container = folder_map[parent]
-                        folder_name = dt_to_name[dt]
-                        new_name = folder_name
-                        counter = 1
-                        while new_name in parent_container:
-                            new_name = f"{folder_name} ({counter})"
-                            counter += 1
-                        parent_container[new_name] = folder
-                        found = True
-                        if dt in root_folders:
-                            root_folders.remove(dt)
-                        break
-                    parent = getattr(parent, 'parent', None)
-            # 步骤5：将所有根文件夹转为名字为key的dict
+            
+            # 步骤1：基于文档遍历顺序和DL层级重建树形结构
+            # 放弃使用 dt.parent，因为 html.parser 对无闭合的 <DT> 标签会产生错误嵌套
             final_data = {}
-            for dt in root_folders:
-                folder = imported_data[dt]
-                folder_name = dt_to_name[dt]
-                new_name = folder_name
-                counter = 1
-                while new_name in final_data:
-                    new_name = f"{folder_name} ({counter})"
-                    counter += 1
-                final_data[new_name] = folder
-            logger.info(f"最终导入数据结构: {final_data}")
+            # stack 维护每个深度的当前父容器 children 字典
+            # 深度 0 对应根容器 final_data
+            stack = {0: final_data}
+            
+            # 使用 find_all 按文档出现顺序遍历所有文件夹(H3)和链接(A)
+            # 2026-12-18 13:35 修改：增加最大嵌套深度与节点数上限，防止畸形HTML（未闭合DL/异常嵌套）导致无限加深目录
+            node_count = 0
+            for tag in dl.find_all(['h3', 'a']):
+                if node_count >= self.MAX_IMPORT_NODES:
+                    logger.warning(f"导入节点数超过上限 {self.MAX_IMPORT_NODES}，已截断剩余内容")
+                    break
+                # 计算当前元素的 DL 祖先数量作为深度
+                depth = len(tag.find_parents('dl'))
+                if depth == 0:
+                    depth = 1  # 至少在第一层
+                if depth > self.MAX_IMPORT_DEPTH:
+                    logger.warning(f"跳过嵌套层级过深({depth})的节点")
+                    continue
+                
+                # 寻找最近的有效父层级
+                parent_depth = depth - 1
+                while parent_depth > 0 and parent_depth not in stack:
+                    parent_depth -= 1
+                
+                container = stack.get(parent_depth, final_data)
+                
+                if tag.name == 'h3':
+                    folder_name = tag.text.strip() or "未命名文件夹"
+                    new_folder = {"type": "folder", "children": {}}
+                    
+                    # 处理同级重名
+                    final_name = folder_name
+                    counter = 1
+                    while final_name in container:
+                        final_name = f"{folder_name} ({counter})"
+                        counter += 1
+                        
+                    container[final_name] = new_folder
+                    node_count += 1
+                    
+                    # 将新文件夹注册为当前深度的父容器
+                    stack[depth] = new_folder["children"]
+                    
+                    # 清理更深层级的栈记录（回到上层时，之前的深层节点不再是父节点）
+                    keys_to_remove = [k for k in stack.keys() if k > depth]
+                    for k in keys_to_remove:
+                        del stack[k]
+                        
+                elif tag.name == 'a':
+                    url = tag.get('href', '')
+                    if not url or self._is_unsafe_bookmark_url(url):
+                        continue
+                        
+                    name = tag.text.strip() or url
+                    icon = tag.get('icon', '')
+                    
+                    url_item = {
+                        "type": "url",
+                        "url": url,
+                        "name": name,
+                        "icon": icon
+                    }
+                    
+                    # 处理同级重名
+                    final_name = name
+                    counter = 1
+                    while final_name in container:
+                        final_name = f"{name} ({counter})"
+                        counter += 1
+                        
+                    container[final_name] = url_item
+                    node_count += 1
+                    
+            logger.debug(f"最终导入数据结构: 顶层条目数={len(final_data)}, 节点数={node_count}")  # 2026-12-18 13:35 修改：日志脱敏，仅输出计数
+            
             # === 修正：所有导入内容放入"已导入"文件夹 ===
             base_name = "已导入(HTML)"
             folder_name = base_name
@@ -344,12 +394,13 @@ class ImportExportService(QObject):
             while folder_name in self.data_manager.data:
                 folder_name = f"{base_name}({counter})"
                 counter += 1
+            # 2026-12-18 13:35 修改：先计算数量再写入并emit，避免data_changed刷新时进度/计数未就绪
+            count = self._count_items(final_data)
             self.data_manager.data[folder_name] = {
                 "type": "folder",
                 "children": final_data
             }
             self.data_manager.data_changed.emit()
-            count = self._count_items(final_data)
             self.import_progress.emit(100, f"导入完成，共导入 {count} 个项目")
             return count
         except Exception as e:
@@ -358,40 +409,7 @@ class ImportExportService(QObject):
             self.import_progress.emit(100, f"导入失败: {str(e)}")
             return 0
     
-    def _process_raw_links(self, links):
-        """直接处理A标签链接列表"""
-        imported_data = {"未分类导入链接": {"type": "folder", "children": {}}}
-        container = imported_data["未分类导入链接"]["children"]
-        
-        for i, a in enumerate(links):
-            if i % 50 == 0:
-                self.import_progress.emit(20 + min(60, int(60 * (i / len(links)))), 
-                                         f"正在处理链接 ({i}/{len(links)})...")
-            
-            url = a.get('href', '')
-            if not url or url.startswith('javascript:') or url.startswith('#'):
-                continue
-                
-            name = a.text.strip() or url
-            
-            # 创建URL项目
-            url_item = {
-                "type": "url",
-                "url": url,
-                "name": name,
-                "icon": ""
-            }
-            
-            # 处理重名
-            final_name = name
-            counter = 1
-            while final_name in container:
-                final_name = f"{name} ({counter})"
-                counter += 1
-            
-            container[final_name] = url_item
-        
-        return imported_data
+    # 2026-12-18 13:35 修改：删除未被引用的死代码_process_raw_links
     
     def _import_html_chunked(self, file_path):
         """
@@ -410,7 +428,7 @@ class ImportExportService(QObject):
             logger.info(f"分块导入文件大小: {file_size_mb:.2f} MB")
             
             # 文件大小限制检查
-            MAX_FILE_SIZE_MB = 3  # 3MB
+            MAX_FILE_SIZE_MB = 5  # 5MB
             if file_size_mb > MAX_FILE_SIZE_MB:
                 logger.error(f"文件太大: {file_size_mb:.2f} MB，超过 {MAX_FILE_SIZE_MB} MB 限制")
                 self.import_progress.emit(100, f"导入失败: 文件太大 ({file_size_mb:.2f} MB)，超过 {MAX_FILE_SIZE_MB} MB 限制")
@@ -454,112 +472,74 @@ class ImportExportService(QObject):
             
             self.import_progress.emit(10, "正在分段解析书签文件...")
             
-            # 创建临时数据结构
-            imported_data = {}
-            bookmark_count = 0
-            
-            # 使用正确的编码重新打开文件，逐行读取并处理
+            # 2026-12-18 13:35 修改：分块解析改为安全全文提取（原H3/A/</DL>重排序状态机在无闭合DL时会不断嵌套子目录，造成循环导入不断添加下一级目录）
             current_encoding = 'utf-8'
             for encoding in encodings:
                 try:
                     with open(file_path, 'r', encoding=encoding, errors='replace') as f:
                         test_line = f.readline()
                     current_encoding = encoding
-                    logger.info(f"使用 {encoding} 编码进行主解析")
+                    logger.info(f"使用 {encoding} 编码进行分段解析")
                     break
                 except Exception:
                     continue
             
             with open(file_path, 'r', encoding=current_encoding, errors='replace') as f:
-                # 使用简化的状态机解析器处理HTML
-                in_dt = False
-                folder_stack = [{"导入的书签": {"type": "folder", "children": {}}}]
-                current_folder = folder_stack[0]["导入的书签"]["children"]
-                current_path = ["导入的书签"]
-                
-                # 记录当前处理的行号和内容，用于调试
-                line_num = 0
-                buffer = ""
-                
-                for line in f:
-                    line_num += 1
-                    if line_num % 1000 == 0:  # 每1000行更新一次进度
-                        progress = 10 + min(70, int(70 * (line_num / 100000)))  # 假设最多10万行
-                        self.import_progress.emit(progress, f"正在解析书签, 已处理 {line_num} 行...")
-                    
-                    line = line.strip()
-                    if not line:
-                        continue
-                    
-                    # 将当前行添加到缓冲区，以处理跨行的标签
-                    buffer += line + " "
-                    
-                    # 每隔几行处理一次缓冲区内容
-                    if line_num % 10 == 0 or '</DL>' in buffer.upper() or '</H3>' in buffer.upper() or '</A>' in buffer.upper():
-                        # 处理缓冲区中的文件夹和链接
-                        self._process_buffer(buffer, folder_stack, current_folder, current_path, bookmark_count)
-                        buffer = ""
+                html_content = f.read()
             
-            # 处理最后的缓冲区内容
-            if buffer:
-                self._process_buffer(buffer, folder_stack, current_folder, current_path, bookmark_count)
+            # 结构复核：拦截主动内容，避免注入式HTML进入解析器
+            if not self._is_valid_html_structure(html_content):
+                logger.error("分段解析前HTML结构校验未通过")
+                self.import_progress.emit(100, "导入失败：文件不是有效的书签HTML或包含主动内容")
+                return 0
+            
+            links = self._extract_links_with_regex(html_content)
+            logger.info(f"分段解析提取到 {len(links)} 个链接")
+            
+            root_folder = {"type": "folder", "children": {}}
+            imported_data = {"导入的书签": root_folder}
+            bookmark_count = 0
+            container = root_folder["children"]
+            for url, name in links:
+                if bookmark_count >= self.MAX_IMPORT_NODES:
+                    logger.warning(f"导入节点数超过上限 {self.MAX_IMPORT_NODES}，已截断剩余内容")
+                    break
+                if self._is_unsafe_bookmark_url(url):
+                    continue
+                if not name:
+                    name = url
+                url_item = {
+                    "type": "url",
+                    "url": url,
+                    "name": name,
+                    "icon": ""
+                }
+                final_name = name
+                counter = 1
+                while final_name in container:
+                    final_name = f"{name} ({counter})"
+                    counter += 1
+                container[final_name] = url_item
+                bookmark_count += 1
             
             self.import_progress.emit(80, "正在处理导入数据...")
             
             # 检查导入结果
             if bookmark_count == 0:
-                logger.error("未找到有效书签，尝试备用解析方法")
-                
-                # 尝试使用更宽松的解析方法
-                try:
-                    # 重新打开文件，使用正则表达式提取所有链接
-                    with open(file_path, 'r', encoding=current_encoding, errors='replace') as f:
-                        content = f.read()
-                        
-                    # 使用正则表达式直接提取所有链接
-                    links = re.findall(r'<A[^>]*HREF="([^"]*)"[^>]*>(.*?)</A>', content, re.IGNORECASE)
-                    
-                    if links:
-                        logger.info(f"使用备用方法找到 {len(links)} 个链接")
-                        
-                        imported_data = {"导入的链接": {"type": "folder", "children": {}}}
-                        for i, (url, name) in enumerate(links):
-                            if not name:
-                                name = url
-                            
-                            # 跳过 javascript: 链接
-                            if url.startswith('javascript:'):
-                                continue
-                            
-                            url_item = {
-                                "type": "url",
-                                "url": url,
-                                "name": name,
-                                "icon": ""
-                            }
-                            
-                            # 处理重名
-                            final_name = name
-                            counter = 1
-                            while final_name in imported_data["导入的链接"]["children"]:
-                                final_name = f"{name} ({counter})"
-                                counter += 1
-                            
-                            imported_data["导入的链接"]["children"][final_name] = url_item
-                        
-                        bookmark_count = len(links)
-                    else:
-                        logger.error("备用方法也未找到有效链接")
-                        self.import_progress.emit(100, "导入失败：未找到有效书签")
-                        return 0
-                        
-                except Exception as e:
-                    logger.error(f"备用解析方法失败: {e}")
-                    self.import_progress.emit(100, "导入失败：未找到有效书签")
-                    return 0
+                logger.error("未找到有效书签")
+                self.import_progress.emit(100, "导入失败：未找到有效书签")
+                return 0
             
-            # 合并到主数据
-            self.data_manager.data.update(imported_data)
+            base_name = "已导入(HTML)"  # 2026-04-01 00:00 导入一致性：分块/通用解析结果统一放入“已导入(HTML)”根目录
+            folder_name = base_name
+            counter = 2
+            while folder_name in self.data_manager.data:
+                folder_name = f"{base_name}({counter})"
+                counter += 1
+            self.data_manager.data[folder_name] = {
+                "type": "folder",
+                "children": imported_data
+            }
             self.data_manager.data_changed.emit()
             
             self.import_progress.emit(100, f"导入完成，共导入 {bookmark_count} 个书签")
@@ -572,69 +552,7 @@ class ImportExportService(QObject):
             self.import_progress.emit(100, f"导入失败: {str(e)}")
             return 0
     
-    def _process_buffer(self, buffer, folder_stack, current_folder, current_path, bookmark_count):
-        """处理缓冲区中的内容，提取文件夹和链接"""
-        # 1. 检查文件夹(H3标签)
-        h3_matches = re.finditer(r'<H3[^>]*>(.*?)</H3>', buffer, re.IGNORECASE)
-        for match in h3_matches:
-            folder_name = match.group(1).strip()
-            if not folder_name:
-                folder_name = f"未命名文件夹_{len(folder_stack)}"
-            
-            # 创建新文件夹
-            new_folder = {"type": "folder", "children": {}}
-            
-            # 处理重名
-            final_name = folder_name
-            counter = 1
-            while final_name in current_folder:
-                final_name = f"{folder_name} ({counter})"
-                counter += 1
-            
-            current_folder[final_name] = new_folder
-            folder_stack.append(new_folder["children"])
-            current_folder = new_folder["children"]
-            current_path.append(final_name)
-        
-        # 2. 检查链接(A标签)
-        a_matches = re.finditer(r'<A[^>]*HREF="([^"]*)"[^>]*>(.*?)</A>', buffer, re.IGNORECASE)
-        for match in a_matches:
-            url = match.group(1).strip()
-            name = match.group(2).strip()
-            
-            # 跳过 javascript: 链接
-            if url.startswith('javascript:'):
-                continue
-                
-            if not name:
-                name = url
-            
-            # 创建URL项目
-            url_item = {
-                "type": "url",
-                "url": url,
-                "name": name,
-                "icon": ""
-            }
-            
-            # 处理重名
-            final_name = name
-            counter = 1
-            while final_name in current_folder:
-                final_name = f"{name} ({counter})"
-                counter += 1
-            
-            current_folder[final_name] = url_item
-            bookmark_count += 1
-        
-        # 3. 检查文件夹结束(</DL>标签)
-        dl_end_count = buffer.upper().count('</DL>')
-        for _ in range(dl_end_count):
-            if len(folder_stack) > 1:
-                folder_stack.pop()
-                current_folder = folder_stack[-1]
-                if current_path:
-                    current_path.pop()
+    # 2026-12-18 13:35 修改：删除已废弃且存在嵌套缺陷的_process_buffer方法（分块解析已改全文正则提取）
     
     def export_html(self, file_path):
         """
@@ -654,9 +572,8 @@ class ImportExportService(QObject):
             
             self.export_progress.emit(50, "正在写入文件...")
             
-            # 写入文件
-            with open(file_path, 'w', encoding='utf-8') as f:
-                f.write(html_content)
+            # 2026-12-18 13:35 修改：导出改为原子写，先写临时文件再替换，避免中断产生损坏文件
+            self._atomic_write_file(file_path, lambda f: f.write(html_content))
             
             count = self._count_items(self.data_manager.data)
             
@@ -698,9 +615,8 @@ class ImportExportService(QObject):
             
             self.export_progress.emit(50, "正在写入文件...")
             
-            # 写入文件
-            with open(file_path, 'w', encoding='utf-8') as f:
-                f.write(html_content)
+            # 2026-12-18 13:35 修改：导出改为原子写，先写临时文件再替换，避免中断产生损坏文件
+            self._atomic_write_file(file_path, lambda f: f.write(html_content))
             
             count = self._count_items(export_data)
             
@@ -732,9 +648,8 @@ class ImportExportService(QObject):
             
             self.export_progress.emit(50, "正在写入JSON文件...")
             
-            # 写入JSON文件
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(export_data, f, ensure_ascii=False, indent=2)
+            # 2026-12-18 13:35 修改：JSON导出改为原子写，先写临时文件再替换，避免中断产生损坏文件
+            self._atomic_write_file(file_path, lambda f: json.dump(export_data, f, ensure_ascii=False, indent=2))
             
             count = self._count_items(export_data)
             
@@ -775,9 +690,8 @@ class ImportExportService(QObject):
             
             self.export_progress.emit(50, "正在写入JSON文件...")
             
-            # 写入JSON文件
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(export_data, f, ensure_ascii=False, indent=2)
+            # 2026-12-18 13:35 修改：JSON导出改为原子写，先写临时文件再替换，避免中断产生损坏文件
+            self._atomic_write_file(file_path, lambda f: json.dump(export_data, f, ensure_ascii=False, indent=2))
             
             count = self._count_items(export_data)
             
@@ -790,48 +704,7 @@ class ImportExportService(QObject):
             self.export_progress.emit(100, f"导出失败: {str(e)}")
             return 0
     
-    def _process_bookmark_folder(self, dl, container, depth=0):
-        from bs4 import Tag
-        if depth > 50:
-            logger.warning("书签嵌套层级过深，忽略更深层级内容")
-            return
-
-        # 只遍历当前DL的直接子节点
-        items = dl.find_all('dt', recursive=False)
-
-        for dt in items:
-            h3 = dt.find('h3')
-            if h3:
-                folder_name = h3.text.strip() or "未命名文件夹"
-                # 直接查找当前DT下的DL，兼容所有主流导出格式
-                next_dl = dt.find('dl', recursive=False)
-                if next_dl:
-                    folder = {"type": "folder", "children": {}}
-                    self._process_bookmark_folder(next_dl, folder["children"], depth + 1)
-                    final_name = folder_name
-                    counter = 1
-                    while final_name in container:
-                        final_name = f"{folder_name} ({counter})"
-                        counter += 1
-                    container[final_name] = folder
-            else:
-                a = dt.find('a')
-                if a and a.get('href'):
-                    url = a['href']
-                    name = a.text.strip() or url
-                    icon = a.get('icon', '')
-                    url_item = {
-                        "type": "url",
-                        "url": url,
-                        "name": name,
-                        "icon": icon
-                    }
-                    final_name = name
-                    counter = 1
-                    while final_name in container:
-                        final_name = f"{name} ({counter})"
-                        counter += 1
-                    container[final_name] = url_item
+    # 2026-12-18 13:35 修改：删除未被引用的死代码_process_bookmark_folder
     
     def _generate_bookmark_html(self, data):
         """生成书签HTML内容"""
@@ -853,20 +726,29 @@ class ImportExportService(QObject):
     
     def _generate_folder_html(self, items, indent_level):
         """生成文件夹HTML内容"""
+        # 2026-12-18 13:35 修改：增加嵌套深度保护与非法节点防护，防止异常数据导致递归过深
+        if not isinstance(items, dict) or indent_level > self.MAX_IMPORT_DEPTH + 2:
+            logger.warning(f"导出HTML跳过异常/过深节点: 层级={indent_level}")
+            return ""
         html = ""
         indent = "    " * indent_level
         
         for name, item in items.items():
-            if item["type"] == "folder":
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "folder":
+                children = item.get("children", {})
+                if not isinstance(children, dict):
+                    children = {}
                 # 生成文件夹HTML
                 html += f"{indent}<DT><H3>{self._escape_html(name)}</H3>\n"
                 html += f"{indent}<DL><p>\n"
-                html += self._generate_folder_html(item["children"], indent_level + 1)
+                html += self._generate_folder_html(children, indent_level + 1)
                 html += f"{indent}</DL><p>\n"
-            else:
+            elif item.get("type") == "url":
                 # 生成URL HTML
-                icon_attr = f" ICON=\"{self._escape_html(item['icon'])}\"" if item.get('icon') else ""
-                html += f"{indent}<DT><A HREF=\"{self._escape_html(item['url'])}\"{icon_attr}>{self._escape_html(item['name'])}</A>\n"
+                icon_attr = f" ICON=\"{self._escape_html(item.get('icon', ''))}\"" if item.get('icon') else ""
+                html += f"{indent}<DT><A HREF=\"{self._escape_html(item.get('url', ''))}\"{icon_attr}>{self._escape_html(item.get('name', ''))}</A>\n"
         
         return html
     
@@ -878,14 +760,31 @@ class ImportExportService(QObject):
     
     def _count_items(self, data):
         """计算项目数量"""
-        count = 0
-        
-        for item in data.values():
-            count += 1
-            if item["type"] == "folder":
-                count += self._count_items(item["children"])
-        
-        return count
+        # 2026-12-18 13:35 修改：递归计数增加环引用/深度/非法节点防护，避免异常数据无限递归或崩溃
+        def _count(d, seen, depth):
+            if not isinstance(d, dict) or depth > self.MAX_IMPORT_DEPTH + 2:
+                return 0
+            if id(d) in seen:
+                return 0
+            seen.add(id(d))
+            total = 0
+            for item in d.values():
+                if not isinstance(item, dict):
+                    continue
+                item_type = item.get("type")
+                if item_type == "folder":
+                    # 2026-12-18 14:25 修改：folder节点自身也纳入已访问集合，彻底阻断节点自引用循环
+                    if id(item) in seen:
+                        continue
+                    seen.add(id(item))
+                    total += 1
+                    total += _count(item.get("children", {}), seen, depth + 1)
+                elif item_type == "url":
+                    # 2026-12-18 14:25 修改：仅统计带有效url字符串的节点，忽略畸形url节点
+                    if isinstance(item.get("url"), str) and item.get("url").strip():
+                        total += 1
+            return total
+        return _count(data, set(), 0)
     
     def _is_valid_html_structure(self, html_content):
         """
@@ -901,19 +800,25 @@ class ImportExportService(QObject):
         if not html_content:
             return False
             
+        lower = html_content.lower()
+        
         # 2. 检查是否包含常见的HTML结构
-        has_html_tag = '<html' in html_content.lower()
-        has_body_tag = '<body' in html_content.lower()
+        has_html_tag = '<html' in lower
+        has_body_tag = '<body' in lower
         
         # 3. 检查常见的书签标记
-        has_dl_tag = '<dl' in html_content.lower()
-        has_a_tag = '<a ' in html_content.lower()
+        has_dl_tag = '<dl' in lower
+        has_a_tag = re.search(r'<a\b', lower) is not None
+        has_dt_tag = '<dt' in lower
+        has_h3_tag = '<h3' in lower
+        has_href_attr = 'href=' in lower
+        has_bookmark_doctype = 'netscape-bookmark-file' in lower
         
         # 4. 检查危险内容
-        has_script = '<script' in html_content.lower()
-        has_iframe = '<iframe' in html_content.lower()
-        has_embed = '<embed' in html_content.lower()
-        has_object = '<object' in html_content.lower()
+        has_script = '<script' in lower
+        has_iframe = '<iframe' in lower
+        has_embed = '<embed' in lower
+        has_object = '<object' in lower
         
         # 检测恶意内容的pattern
         dangerous_patterns = [
@@ -925,22 +830,35 @@ class ImportExportService(QObject):
             'document.write',  # 直接写入页面
         ]
         
-        has_dangerous_pattern = any(pattern in html_content.lower() for pattern in dangerous_patterns)
+        has_dangerous_pattern = any(pattern in lower for pattern in dangerous_patterns)
         
         # 记录分析结果
         logger.info(f"HTML分析: HTML标签:{has_html_tag}, BODY标签:{has_body_tag}, " +
                    f"DL标签:{has_dl_tag}, A标签:{has_a_tag}")
         
-        if has_script or has_iframe or has_embed or has_object:
-            logger.warning(f"HTML包含潜在危险元素: Script:{has_script}, Iframe:{has_iframe}, " +
+        # 2026-12-18 13:35 修改：主动内容标签改为真正拦截，不再仅告警后继续解析
+        has_active_content = has_script or has_iframe or has_embed or has_object
+        if has_active_content:
+            logger.warning(f"HTML包含主动内容元素，已拒绝导入: Script:{has_script}, Iframe:{has_iframe}, " +
                           f"Embed:{has_embed}, Object:{has_object}")
+            return False
         
         if has_dangerous_pattern:
-            logger.warning("HTML包含可疑模式或恶意代码指示")
+            logger.warning("HTML包含可疑模式或恶意代码指示，链接级过滤将跳过危险URL")
             
-        # 如果是书签文件，应该至少包含链接标签，并且可能有DL结构
-        is_valid = has_a_tag and not has_dangerous_pattern
+        is_bookmark_like = has_bookmark_doctype or has_dl_tag or has_dt_tag or has_h3_tag
+        is_valid = has_a_tag and has_href_attr and is_bookmark_like
         return is_valid
+
+    def _is_unsafe_bookmark_url(self, url):
+        if not url:
+            return True
+        u = str(url).strip().lower()
+        if not u:
+            return True
+        # 2026-12-18 13:35 修改：补充拦截file:本地文件协议，防止导入链接读取本地资源
+        return (u.startswith('javascript:') or u.startswith('data:') or u.startswith('vbscript:')
+                or u.startswith('file:') or u.startswith('#'))
     
     def _manual_clean_html(self, soup):
         """
@@ -976,22 +894,21 @@ class ImportExportService(QObject):
         for tag in soup.find_all('form'):
             tag.decompose()
             
-        # 移除所有事件属性
-        dangerous_attrs = [
-            'onclick', 'onmouseover', 'onmouseout', 'onload', 'onerror',
-            'onkeyup', 'onkeydown', 'onkeypress', 'onblur', 'onfocus',
-            'onsubmit', 'onchange', 'onmousedown', 'onmouseup'
-        ]
-        
+        # 2026-12-18 13:35 修改：移除所有on*事件属性（含表单action类危险属性），并统一拦截vbscript:/file:等不安全链接
         for tag in soup.find_all(True):  # 查找所有标签
-            for attr in dangerous_attrs:
-                if tag.has_attr(attr):
-                    del tag[attr]
+            attrs_to_delete = []
+            for attr in list(tag.attrs.keys()):
+                attr_lower = attr.lower()
+                if attr_lower.startswith('on'):
+                    attrs_to_delete.append(attr)
+            for attr in attrs_to_delete:
+                del tag[attr]
+            if tag.has_attr('formaction'):
+                del tag['formaction']
                     
-            # 清理使用javascript:协议的链接
+            # 清理使用不安全协议的链接
             if tag.name == 'a' and tag.has_attr('href'):
-                href = tag['href'].lower()
-                if href.startswith('javascript:') or href.startswith('data:'):
+                if self._is_unsafe_bookmark_url(tag.get('href', '')):
                     tag['href'] = '#'
                     
         return soup

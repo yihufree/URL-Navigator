@@ -100,8 +100,8 @@ class SearchService(QObject):
             if self._bookmark_matches(bookmark, query, options):
                 results.append({
                     "path": path,
-                    "item": bookmark.to_dict(),
-                    "name": bookmark.name
+                    "item": bookmark,
+                    "name": bookmark.get("name", path[-1] if path else "")
                 })
                 
                 # 检查是否达到最大结果数
@@ -121,19 +121,21 @@ class SearchService(QObject):
             书签列表，每个元素是 (路径, 书签) 元组
         """
         bookmarks = []
+        search_root = options.get("search_root", [])
+        search_container = self.data_manager.get_item_at_path(search_root) if search_root else self.data_manager.data
+        if search_container is None:
+            return bookmarks  # 2026-03-31 00:00 P1整改：支持限定搜索根路径，避免未接入服务与现有数据结构脱节
         
         def traverse_folder(folder, path):
             for name, item in folder.items():
                 current_path = path + [name]
                 
                 if item["type"] == "url":
-                    from models.bookmark import Bookmark
-                    bookmark = Bookmark.from_dict(item)
-                    bookmarks.append((current_path, bookmark))
+                    bookmarks.append((current_path, item))
                 else:  # folder
                     traverse_folder(item["children"], current_path)
         
-        traverse_folder(self.data_manager.data, [])
+        traverse_folder(search_container, list(search_root))
         return bookmarks
     
     def _bookmark_matches(self, bookmark, query, options):
@@ -150,25 +152,29 @@ class SearchService(QObject):
         """
         # 搜索名称
         if options["search_names"]:
-            name = bookmark.name if options["case_sensitive"] else bookmark.name.lower()
+            bookmark_name = bookmark.get("name", "")
+            name = bookmark_name if options["case_sensitive"] else bookmark_name.lower()
             if query in name:
                 return True
         
         # 搜索URL
         if options["search_urls"]:
-            url = bookmark.url if options["case_sensitive"] else bookmark.url.lower()
+            bookmark_url = bookmark.get("url", "")
+            url = bookmark_url if options["case_sensitive"] else bookmark_url.lower()
             if query in url:
                 return True
         
         # 搜索描述
-        if options["search_descriptions"] and bookmark.description:
-            description = bookmark.description if options["case_sensitive"] else bookmark.description.lower()
+        bookmark_description = bookmark.get("description", "")
+        if options["search_descriptions"] and bookmark_description:
+            description = bookmark_description if options["case_sensitive"] else bookmark_description.lower()
             if query in description:
                 return True
         
         # 搜索标签
-        if options["search_tags"] and bookmark.tags:
-            for tag in bookmark.tags:
+        bookmark_tags = bookmark.get("tags", [])
+        if options["search_tags"] and bookmark_tags:
+            for tag in bookmark_tags:
                 tag_text = tag if options["case_sensitive"] else tag.lower()
                 if query in tag_text:
                     return True

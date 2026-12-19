@@ -27,9 +27,18 @@ class UrlNavigatorApp(QMainWindow):
         # 新增：初始化配置对象
         self.config = Config()
         
-        # 加载语言设置
-        saved_language = self.settings.value("language", "zh")
+        # 2026-12-18 14:15 修改：统一语言设置读取（config为优先源，兼容旧QSettings键并同步），非法语言回退中文
+        saved_language = self.config.get("language", "current", "zh")
+        legacy_language = self.settings.value("language", None)
+        if legacy_language and legacy_language != saved_language:
+            if saved_language == "zh":
+                saved_language = legacy_language
+            self.config.set("language", "current", saved_language)
+        if saved_language not in language_manager.get_available_languages():
+            saved_language = "zh"
         language_manager.set_language(saved_language)
+        self.config.set("language", "current", saved_language)
+        self.settings.setValue("language", saved_language)
         
         # 从配置系统获取路径
         self._init_paths_from_config()
@@ -44,7 +53,7 @@ class UrlNavigatorApp(QMainWindow):
         
         # 初始化服务
         self.data_manager = DataManager(self.data_file)
-        self.favicon_service = FaviconService(self.icons_dir)
+        self.favicon_service = FaviconService(self.icons_dir, self.config)  # 2026-12-18 12:59 修改：传入配置以默认关闭联网获取
         self.import_export_service = ImportExportService(self.data_manager)
         
         # 加载数据
@@ -113,11 +122,19 @@ class UrlNavigatorApp(QMainWindow):
             if is_backup_dir_empty:
                 logger.info("备份目录为空，执行自动备份...")
             
+            if not os.path.exists(self.data_file):
+                logger.info("自动备份前未检测到数据文件，先尝试保存当前数据")
+                self.data_manager.save()  # 2026-03-31 00:00 P0整改：首次运行时先落盘数据文件，避免备份阶段直接复制失败
+            
+            data_file_exists = os.path.exists(self.data_file)
+            
             # JSON 格式备份
             json_backup_path = os.path.join(self.backup_dir, f"{date_time_str}_bookmarks.json")
-            if not os.path.exists(json_backup_path):
+            if data_file_exists and not os.path.exists(json_backup_path):
                 shutil.copy2(self.data_file, json_backup_path)
                 logger.info(f"数据文件已备份到: {json_backup_path}")
+            elif not data_file_exists:
+                logger.warning("自动备份跳过 JSON 备份：数据文件仍不存在")  # 2026-03-31 00:00 P0整改：为首次运行或异常场景增加明确兜底日志
             
             # HTML 格式备份
             html_backup_path = os.path.join(self.backup_dir, f"{date_time_str}_bookmarks.html")
@@ -265,7 +282,7 @@ class UrlNavigatorApp(QMainWindow):
         
         # 重新初始化服务
         self.data_manager = DataManager(self.data_file)
-        self.favicon_service = FaviconService(self.icons_dir)
+        self.favicon_service = FaviconService(self.icons_dir, self.config)  # 2026-12-18 12:59 修改：切换路径后仍保留配置控制联网开关
         self.import_export_service = ImportExportService(self.data_manager)
         
         # 重新加载数据

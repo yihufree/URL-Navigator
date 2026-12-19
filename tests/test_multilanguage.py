@@ -10,7 +10,8 @@ from PyQt5.QtWidgets import QApplication, QMainWindow, QVBoxLayout, QWidget, QLa
 from PyQt5.QtCore import Qt
 
 # 添加项目路径
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, PROJECT_ROOT)  # 2026-03-31 00:00 P2整改：统一测试脚本从项目根目录导入模块，避免 tests 目录直接执行时导入失败
 
 from utils.language_manager import language_manager
 

@@ -126,13 +126,21 @@ class BlindBoxManager:
         opened_count = 0
         import webbrowser
         import time
+        from utils.url_utils import validate_url  # 2026-04-01 00:00 统一URL打开校验：盲盒打开前先进行协议/格式安全验证
+        opened_urls = []  # 2026-04-01 00:00 统一URL打开校验：仅将实际打开成功的URL写入历史，避免记录无效/危险URL
         
         for url, name, path in random_urls:
             if url:
                 try:
-                    webbrowser.open(url)
-                    logger.info(f"盲盒打开URL: {url}")
+                    is_valid, sanitized_url, message = validate_url(url)  # 2026-04-01 00:00 统一URL打开校验：复用统一校验逻辑
+                    if not is_valid:
+                        logger.warning(f"盲盒跳过不安全URL: {url}, 原因: {message}")  # 2026-04-01 00:00 统一URL打开校验：阻断危险协议（javascript/data/vbscript/file等）
+                        continue
+                    url_to_open = sanitized_url if sanitized_url else url  # 2026-04-01 00:00 统一URL打开校验：使用清理后的URL
+                    webbrowser.open(url_to_open)
+                    logger.info(f"盲盒打开URL: {url_to_open}")  # 2026-04-01 00:00 统一URL打开校验：记录实际打开的URL
                     opened_count += 1
+                    opened_urls.append((url_to_open, name, path))  # 2026-04-01 00:00 统一URL打开校验：用于写入历史的真实打开集合
                     # 添加延迟，避免浏览器进程冲突
                     time.sleep(0.5)
                 except Exception as e:
@@ -144,9 +152,9 @@ class BlindBoxManager:
                     continue
         
         # 记录历史
-        self._add_to_history(random_urls)
+        self._add_to_history(opened_urls)  # 2026-04-01 00:00 统一URL打开校验：只记录实际打开成功的URL
         
-        return opened_count, random_urls
+        return opened_count, opened_urls  # 2026-04-01 00:00 统一URL打开校验：返回与历史一致的打开列表
     
     def _load_history(self):
         """加载历史记录"""
